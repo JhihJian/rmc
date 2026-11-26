@@ -1,0 +1,117 @@
+# remote-exec-mcp
+
+通过 SSH + tmux 给 agent 提供远端命令执行的 stdio MCP 服务。
+
+设计上不实现任何通道协议，也不持有任何状态：
+
+- **传输与认证**交给 SSH，设备清单就是 `~/.ssh/config`，权限就是没有配置的别名。
+- **会话存活与可观测性**交给 tmux，任务终止后 pane 保留，人可以只读旁观。
+- **本进程**只做参数校验、命令封装和结果解析，进程退出后不留任何状态。
+
+## 能力
+
+| 工具 | 作用 |
+| --- | --- |
+| `remote_exec` | 在目标设备的 tmux 会话里执行一条命令，阻塞到结束或超时，返回退出码与终端输出 |
+| `session_list` | 列出本工具创建的会话，含是否已结束、空闲秒数、当前命令 |
+| `session_read` | 读取某个会话的最近输出，不阻塞 |
+| `session_kill` | 结束并删除会话，用于清理或中止运行中的任务 |
+
+## 关键实现选择
+
+**命令用 base64 传输。** 一次调用要穿过两层 shell：`ssh host <script>` 会把参数拼成字符串交给远端 login shell，tmux 的参数又要再经过一次解析。用 base64 编码后命令内容只含 `A-Za-z0-9+/=`，两层都不需要转义，引号、`$`、换行、分号可以原样传递。
+
+**启动、等待、取退出码、取输出合并成一次 SSH 调用。** 远端脚本负责轮询 `#{pane_dead}`，Go 侧只等一次往返。单次执行约 0.85 秒固定开销，与命令本身耗时无关。
+
+**结束检测用 tmux 的 `pane_dead_status`，不猜提示符。** 命令结束后的真实退出码由 tmux 内核给出，不需要哨兵字符串，也不需要匹配 prompt。
+
+**输出用 `capture-pane -p -S -` 取全历史。** 默认的 `capture-pane` 只给可见屏（约 23 行），加 `-S -` 才能拿到完整缓冲。旧版 tmux 在 `remain-on-exit` 时插入的 `Pane is dead (...)` 提示行会被过滤掉。
+
+## 构建
+
+```bash
+CGO_ENABLED=0 go build -ldflags="-s -w" -o remote-exec-mcp .
+```
+
+单文件静态二进制，约 2.7 MB，无运行时依赖。启动约 5 毫秒，空闲 RSS 数 MB。
+
+交叉编译到 ARM64 设备：
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o remote-exec-mcp-arm64 .
+```
+
+## 接入 pi
+
+写入 `~/.pi/agent/mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "remote-exec": {
+      "command": "/path/to/remote-exec-mcp",
+      "description": "通过 SSH 在远端设备执行命令与操作 tmux 会话",
+      "timeout": 300
+    }
+  }
+}
+```
+
+`timeout` 需要大于 `remote_exec` 的 `timeout_seconds`。pi 默认单请求 60 秒，工具默认阻塞 120 秒，不调整会导致客户端先超时。
+
+stdio 方式不需要常驻服务、不需要端口、不需要 token，pi 启动时拉起进程，会话结束进程退出。
+
+## 前置条件
+
+1. 本机 `~/.ssh/config` 里已经有目标设备的免密配置。设备清单和跳板配置见 `DEVICES.md` 对应的运维记录。
+2. 目标设备装有 tmux。版本低于 3.4 时 `remain-on-exit-format` 不可用，本工具不依赖它，只依赖 1.8 起就有的 `pane_dead_status`。
+
+## 人怎么看 agent 在做什么
+
+每个任务一个会话，会话名带 `ret-` 前缀，可读且不冲突：
+
+```bash
+# 列出所有任务
+ssh nm21 'tmux list-sessions -F "#{session_name} dead=#{pane_dead} idle=#{session_activity}"'
+
+# 只读旁观，键盘输入无效，不会打断 agent
+ssh -t nm21 'tmux attach -r -t ret-a1b2c3d4'
+```
+
+`-r` 是关键：只读附加既能实时看到完整终端画面，又不会误操作。多个用户可以同时附加同一个会话。
+
+任务结束后 pane 由 `remain-on-exit` 保留，可以事后回看输出和退出码。已结束会话的内存开销约 51 KB，保留几小时不影响设备。
+
+## 并发
+
+多个 agent 同时操作同一台设备时，各自拿到不同的会话名，互不干扰。实测三个并发任务总耗时等于单个任务耗时，没有串行。
+
+需要注意 tmux 只隔离终端，不隔离设备上的共享资源。两个任务同时改同一个文件、同时用 apt、同时占同一个端口仍然会冲突。这类冲突要靠工作目录隔离和 `flock`，不在本工具职责内。
+
+## 资源开销
+
+在 1 GB 内存的 ARM64 设备上实测：
+
+| 项 | 开销 |
+| --- | --- |
+| 一次 SSH 连接在目标机 fork 的 sshd | 约 12 MB，命令结束释放 |
+| 一个活跃 tmux 会话 | 约 0.76 MB |
+| 一个已结束但保留的会话 | 约 51 KB |
+| 人 `attach -r` 旁观时 | 额外约 2 到 3 MB |
+
+目标设备不需要安装任何额外服务，只用到本来就在跑的 sshd。
+
+## 限制
+
+- 一次 `remote_exec` 只能跑一条命令。需要多条命令时用 `sh -c` 或写成复合命令，一个任务一个会话，不要复用会话连续发命令（那样会丢失上次的输出）。
+- 超时后远端命令仍在运行，工具返回当前输出快照并给出提示。要继续看用 `session_read`，要中止用 `session_kill`。
+- 输出上限 96 KiB，超出截断并标记，避免撑爆 agent 上下文。
+- 不提供文件传输。传文件用 `scp`，或者让命令内部处理。
+
+## 测试
+
+```bash
+go test ./...
+```
+
+单元测试覆盖参数校验、base64 封装不泄漏原始命令、状态解析、提示行过滤、截断和会话名生成。

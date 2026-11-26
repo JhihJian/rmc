@@ -1,0 +1,220 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+const (
+	statusMarker = "__RET_STATUS__"
+	outputMarker = "__RET_OUTPUT__"
+
+	sessionPrefix = "ret-"
+
+	// 轮询间隔与上限。远端等待，避免每条命令多次 SSH 往返。
+	pollInterval = "0.2"
+	maxOutput    = 96 * 1024
+)
+
+var (
+	hostPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,252}$`)
+	sessionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	// 旧版 tmux 在 remain-on-exit 时插入的提示行，不属于命令输出。
+	deadBannerPattern = regexp.MustCompile(`^Pane is dead \(`)
+)
+
+// sessionResult 是远端一次调用返回的解析结果。
+type sessionResult struct {
+	Session   string
+	Dead      bool
+	ExitCode  string
+	Output    string
+	Truncated bool
+}
+
+func validateHost(host string) error {
+	if !hostPattern.MatchString(host) {
+		return fmt.Errorf("invalid host %q: only letters, digits, dot, dash and underscore are allowed", host)
+	}
+	return nil
+}
+
+func validateSession(name string) error {
+	if !sessionPattern.MatchString(name) {
+		return fmt.Errorf("invalid session %q: only letters, digits, dash and underscore are allowed", name)
+	}
+	return nil
+}
+
+// newSessionName 生成带前缀的会话名，便于用户用 list-sessions 识别。
+func newSessionName() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return sessionPrefix + "00000000"
+	}
+	return sessionPrefix + hex.EncodeToString(b[:])
+}
+
+// runSSH 在目标机执行一段 shell 脚本。脚本内容由本包构造，不接受外部拼接。
+func runSSH(ctx context.Context, host, script string) (stdout, stderr string, code int, err error) {
+	cmd := exec.CommandContext(ctx, "ssh",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-T",
+		host, script,
+	)
+	var out, errOut strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+
+	runErr := cmd.Run()
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			return out.String(), errOut.String(), exitErr.ExitCode(), nil
+		}
+		if ctx.Err() != nil {
+			return out.String(), errOut.String(), -1, ctx.Err()
+		}
+		return out.String(), errOut.String(), -1, runErr
+	}
+	return out.String(), errOut.String(), 0, nil
+}
+
+// startScript 构造「创建会话 + 设 remain-on-exit + 用 base64 命令替换 pane」的一次调用。
+// 命令内容经 base64 传输，同时穿过 SSH 与 tmux 两层 shell 而不需要转义。
+func startScript(session, command string, timeoutSeconds int) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(command))
+	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
+	if ticks < 1 {
+		ticks = 1
+	}
+
+	var b strings.Builder
+	b.WriteString("tmux new-session -d -s '" + session + "' \\; ")
+	b.WriteString("set-option -g remain-on-exit on \\; ")
+	b.WriteString("respawn-pane -k -t '" + session + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
+	b.WriteString("n=0\n")
+	b.WriteString("while : ; do\n")
+	b.WriteString("  st=$(tmux display -p -t '" + session + "' '#{pane_dead} #{pane_dead_status}' 2>/dev/null) || { echo \"" + statusMarker + " 2 -\"; break; }\n")
+	b.WriteString("  set -- $st\n")
+	b.WriteString("  if [ \"${1:-}\" = \"1\" ]; then echo \"" + statusMarker + " 1 ${2:--}\"; break; fi\n")
+	b.WriteString("  n=$((n+1))\n")
+	b.WriteString("  if [ \"$n\" -ge " + strconv.Itoa(ticks) + " ]; then echo \"" + statusMarker + " 0 -\"; break; fi\n")
+	b.WriteString("  sleep " + pollInterval + "\n")
+	b.WriteString("done\n")
+	b.WriteString("echo \"" + outputMarker + "\"\n")
+	b.WriteString("tmux capture-pane -p -S - -t '" + session + "' 2>/dev/null\n")
+	return b.String()
+}
+
+// parseStartResult 解析 startScript 的输出。
+func parseStartResult(session, raw string) (sessionResult, error) {
+	res := sessionResult{Session: session}
+	statusLine := ""
+	afterOutput := false
+	var body []string
+
+	for _, line := range strings.Split(raw, "\n") {
+		if !afterOutput {
+			if strings.HasPrefix(line, statusMarker) {
+				statusLine = strings.TrimSpace(strings.TrimPrefix(line, statusMarker))
+				continue
+			}
+			if line == outputMarker {
+				afterOutput = true
+				continue
+			}
+			continue
+		}
+		body = append(body, line)
+	}
+
+	if statusLine == "" {
+		return res, fmt.Errorf("session %s: gateway did not report status", session)
+	}
+	fields := strings.Fields(statusLine)
+	if len(fields) < 1 {
+		return res, fmt.Errorf("session %s: malformed status %q", session, statusLine)
+	}
+	res.Dead = fields[0] == "1"
+	if len(fields) > 1 {
+		res.ExitCode = fields[1]
+	}
+	res.Output, res.Truncated = cleanOutput(strings.Join(body, "\n"))
+	return res, nil
+}
+
+// cleanOutput 去掉 tmux 的退出提示行、行尾空白和尾部空行，并在超长时截断。
+func cleanOutput(raw string) (string, bool) {
+	lines := strings.Split(raw, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if deadBannerPattern.MatchString(strings.TrimSpace(line)) {
+			continue
+		}
+		kept = append(kept, strings.TrimRight(line, " \t"))
+	}
+	for len(kept) > 0 && kept[len(kept)-1] == "" {
+		kept = kept[:len(kept)-1]
+	}
+	out := strings.Join(kept, "\n")
+	if len(out) > maxOutput {
+		return out[:maxOutput] + "\n\n[output truncated at 96 KiB]", true
+	}
+	return out, false
+}
+
+// listScript 列出本工具创建的会话，按活动时间倒序。
+func listScript() string {
+	return "tmux list-sessions -F '#{session_name}\t#{pane_dead}\t#{session_activity}\t#{pane_current_command}' 2>/dev/null | grep '^" +
+		sessionPrefix + "' || true\n"
+}
+
+type sessionInfo struct {
+	Name     string
+	Dead     bool
+	Activity string
+	Command  string
+}
+
+func parseSessionList(raw string) []sessionInfo {
+	var out []sessionInfo
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 4 {
+			continue
+		}
+		out = append(out, sessionInfo{
+			Name:     fields[0],
+			Dead:     fields[1] == "1",
+			Activity: fields[2],
+			Command:  fields[3],
+		})
+	}
+	return out
+}
+
+// readScript 读取会话最近的若干行（含历史）。
+func readScript(session string, lines int) string {
+	if lines <= 0 {
+		lines = 200
+	}
+	return "tmux capture-pane -p -S -" + strconv.Itoa(lines) + " -t '" + session + "' 2>/dev/null || true\n"
+}
+
+func killScript(session string) string {
+	return "tmux kill-session -t '" + session + "' 2>/dev/null || true\n"
+}

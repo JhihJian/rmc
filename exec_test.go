@@ -1,0 +1,170 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestValidateHost(t *testing.T) {
+	valid := []string{"nm21", "xiaomi-laptop", "192.168.1.63", "mac", "a.b-c_d"}
+	for _, h := range valid {
+		if err := validateHost(h); err != nil {
+			t.Errorf("validateHost(%q) = %v, want nil", h, err)
+		}
+	}
+	invalid := []string{"", "-bad", "has space", "semi;colon", "quote'x", "dollar$x", "back`tick", strings.Repeat("a", 300)}
+	for _, h := range invalid {
+		if err := validateHost(h); err == nil {
+			t.Errorf("validateHost(%q) = nil, want error", h)
+		}
+	}
+}
+
+func TestValidateSession(t *testing.T) {
+	valid := []string{"ret-abc123", "ret_1", "a", "A-b_9"}
+	for _, s := range valid {
+		if err := validateSession(s); err != nil {
+			t.Errorf("validateSession(%q) = %v, want nil", s, err)
+		}
+	}
+	invalid := []string{"", "-x", "has space", "semi;x", "dot.x", strings.Repeat("a", 65)}
+	for _, s := range invalid {
+		if err := validateSession(s); err == nil {
+			t.Errorf("validateSession(%q) = nil, want error", s)
+		}
+	}
+}
+
+func TestNewSessionName(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		name := newSessionName()
+		if !strings.HasPrefix(name, sessionPrefix) {
+			t.Fatalf("name %q missing prefix", name)
+		}
+		if err := validateSession(name); err != nil {
+			t.Fatalf("generated name %q invalid: %v", name, err)
+		}
+		if seen[name] {
+			t.Fatalf("duplicate name %q", name)
+		}
+		seen[name] = true
+	}
+}
+
+func TestStartScriptEmbeddsBase64Only(t *testing.T) {
+	// 命令里的 shell 元字符不能直接出现在脚本里，只能以 base64 形式出现。
+	dangerous := `echo "a b" ; rm -rf /tmp/x && echo $HOME 'quote'`
+	script := startScript("ret-test", dangerous, 10)
+
+	if strings.Contains(script, "rm -rf") {
+		t.Fatal("raw command leaked into script")
+	}
+	if strings.Contains(script, "$HOME") {
+		t.Fatal("raw variable leaked into script")
+	}
+	if !strings.Contains(script, "base64 -d|sh") {
+		t.Fatal("script must decode base64 before executing")
+	}
+	if !strings.Contains(script, "ret-test") {
+		t.Fatal("session name missing")
+	}
+	if !strings.Contains(script, "#{pane_dead} #{pane_dead_status}") {
+		t.Fatal("status query missing")
+	}
+}
+
+func TestStartScriptTimeoutTicks(t *testing.T) {
+	cases := map[int]string{
+		1:   "-ge 5",
+		120: "-ge 600",
+		0:   "-ge 1",
+		-5:  "-ge 1",
+	}
+	for seconds, want := range cases {
+		script := startScript("ret-x", "true", seconds)
+		if !strings.Contains(script, want) {
+			t.Errorf("timeout %d: want %q in script", seconds, want)
+		}
+	}
+}
+
+func TestParseStartResult(t *testing.T) {
+	raw := strings.Join([]string{
+		"some noise",
+		statusMarker + " 1 7",
+		outputMarker,
+		"line one",
+		"line two",
+	}, "\n")
+
+	res, err := parseStartResult("ret-a", raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !res.Dead {
+		t.Error("want Dead=true")
+	}
+	if res.ExitCode != "7" {
+		t.Errorf("exit code = %q, want 7", res.ExitCode)
+	}
+	if res.Output != "line one\nline two" {
+		t.Errorf("output = %q", res.Output)
+	}
+}
+
+func TestParseStartResultStillRunning(t *testing.T) {
+	raw := statusMarker + " 0 -\n" + outputMarker + "\npartial"
+	res, err := parseStartResult("ret-b", raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if res.Dead {
+		t.Error("want Dead=false for timeout")
+	}
+	if res.Output != "partial" {
+		t.Errorf("output = %q", res.Output)
+	}
+}
+
+func TestParseStartResultMissingStatus(t *testing.T) {
+	if _, err := parseStartResult("ret-c", "garbage only"); err == nil {
+		t.Fatal("want error when status marker is absent")
+	}
+}
+
+func TestCleanOutputStripsDeadBanner(t *testing.T) {
+	raw := "hello\nPane is dead (status 7, Thu Nov 26 19:46:32 2026)\n\n\n"
+	got, truncated := cleanOutput(raw)
+	if got != "hello" {
+		t.Errorf("cleanOutput = %q, want %q", got, "hello")
+	}
+	if truncated {
+		t.Error("want truncated=false")
+	}
+}
+
+func TestCleanOutputTruncates(t *testing.T) {
+	raw := strings.Repeat("x", maxOutput+100)
+	got, truncated := cleanOutput(raw)
+	if !truncated {
+		t.Error("want truncated=true")
+	}
+	if !strings.HasSuffix(got, "[output truncated at 96 KiB]") {
+		t.Error("missing truncation notice")
+	}
+}
+
+func TestParseSessionList(t *testing.T) {
+	raw := "ret-a\t0\t1795693592\tbash\nret-b\t1\t1795693600\t\n\n"
+	got := parseSessionList(raw)
+	if len(got) != 2 {
+		t.Fatalf("got %d sessions, want 2", len(got))
+	}
+	if got[0].Name != "ret-a" || got[0].Dead {
+		t.Errorf("first = %+v", got[0])
+	}
+	if got[1].Name != "ret-b" || !got[1].Dead {
+		t.Errorf("second = %+v", got[1])
+	}
+}
