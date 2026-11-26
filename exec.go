@@ -19,6 +19,10 @@ const (
 
 	sessionPrefix = "ret-"
 
+	// 执行模式。tmux 模式提供会话存活与可观测性；direct 模式在目标设备无 tmux 时使用。
+	modeTmux   = "tmux"
+	modeDirect = "direct"
+
 	// 轮询间隔与上限。远端等待，避免每条命令多次 SSH 往返。
 	pollInterval = "0.2"
 	maxOutput    = 96 * 1024
@@ -33,6 +37,7 @@ var (
 
 // sessionResult 是远端一次调用返回的解析结果。
 type sessionResult struct {
+	Mode      string
 	Session   string
 	Dead      bool
 	ExitCode  string
@@ -89,6 +94,41 @@ func runSSH(ctx context.Context, host, script string) (stdout, stderr string, co
 	return out.String(), errOut.String(), 0, nil
 }
 
+// runSSHStdin 把命令作为脚本从标准输入交给远端的 sh -s 执行。
+// 命令内容不经过任何命令行解析，引号、$、换行、以 - 开头的文本都不需要处理。
+func runSSHStdin(ctx context.Context, host, command string) (stdout, stderr string, code int, err error) {
+	cmd := exec.CommandContext(ctx, "ssh",
+		"-q",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-T",
+		host, "sh -s",
+	)
+	cmd.Stdin = strings.NewReader(command)
+
+	var out, errOut strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+
+	runErr := cmd.Run()
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			return out.String(), errOut.String(), exitErr.ExitCode(), nil
+		}
+		if ctx.Err() != nil {
+			return out.String(), errOut.String(), -1, ctx.Err()
+		}
+		return out.String(), errOut.String(), -1, runErr
+	}
+	return out.String(), errOut.String(), 0, nil
+}
+
+// DetectTmuxScript 用于判断目标设备是否装了 tmux。
+func DetectTmuxScript() string {
+	return "command -v tmux >/dev/null 2>&1 && echo yes || echo no\n"
+}
+
 // startScript 构造「创建会话 + 设 remain-on-exit + 用 base64 命令替换 pane」的一次调用。
 // 命令内容经 base64 传输，同时穿过 SSH 与 tmux 两层 shell 而不需要转义。
 func startScript(session, command string, timeoutSeconds int) string {
@@ -118,7 +158,7 @@ func startScript(session, command string, timeoutSeconds int) string {
 
 // parseStartResult 解析 startScript 的输出。
 func parseStartResult(session, raw string) (sessionResult, error) {
-	res := sessionResult{Session: session}
+	res := sessionResult{Mode: modeTmux, Session: session}
 	statusLine := ""
 	afterOutput := false
 	var body []string

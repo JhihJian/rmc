@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,9 @@ import (
 )
 
 const versionString = "0.1.0"
+
+// tmuxCap 记录各设备是否具备 tmux，用于选择执行路径。
+var tmuxCap = newTmuxCapability()
 
 // maxTimeoutSeconds 限制单次阻塞等待上限，避免 Go 侧无限期挂住。
 const maxTimeoutSeconds = 3600
@@ -117,13 +121,20 @@ type execArgs struct {
 }
 
 type execReply struct {
-	Session   string `json:"session"`
+	Mode      string `json:"mode"`
+	Session   string `json:"session,omitempty"`
 	ExitCode  *int   `json:"exit_code"`
 	TimedOut  bool   `json:"timed_out"`
 	Kept      bool   `json:"kept"`
 	Output    string `json:"output"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Note      string `json:"note,omitempty"`
+}
+
+func noTmuxMessage(host string) string {
+	return host + " 未安装 tmux，不支持会话操作。" +
+		"remote_exec 在该设备上会自动降级为直接 SSH 执行，但没有会话可列出、读取或结束。" +
+		"如需会话能力，请在目标设备安装 tmux。"
 }
 
 func toJSON(v any) string {
@@ -170,6 +181,17 @@ func toolRemoteExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second+20*time.Second)
 	defer cancel()
 
+	hasTmux, err := tmuxCap.Has(callCtx, args.Host)
+	if err != nil {
+		return err.Error(), true
+	}
+	if !hasTmux {
+		// 直连模式没有「远端继续运行」这回事，timeout_seconds 就是硬超时。
+		directCtx, directCancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second)
+		defer directCancel()
+		return directExec(directCtx, args)
+	}
+
 	stdout, stderr, code, err := runSSH(callCtx, args.Host, startScript(session, args.Command, args.TimeoutSeconds))
 	if err != nil {
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
@@ -188,6 +210,7 @@ func toolRemoteExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}
 
 	reply := execReply{
+		Mode:      res.Mode,
 		Session:   res.Session,
 		TimedOut:  !res.Dead,
 		Kept:      keep,
@@ -210,6 +233,42 @@ func toolRemoteExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	return toJSON(reply), false
 }
 
+// directExec 在目标设备没有 tmux 时降级为直接 SSH 执行。
+// 命令经 stdin 交给远端 sh -s，不经命令行解析，也不需要 base64。
+func directExec(ctx context.Context, args execArgs) (string, bool) {
+	stdout, stderr, code, err := runSSHStdin(ctx, args.Host, args.Command)
+
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if err != nil && !timedOut {
+		return fmt.Sprintf("在 %s 上直接执行失败: %v", args.Host, err), true
+	}
+
+	combined := stdout
+	if s := strings.TrimRight(stderr, "\n"); s != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += s
+	}
+	output, truncated := cleanOutput(combined)
+
+	reply := execReply{
+		Mode:      modeDirect,
+		Kept:      false,
+		TimedOut:  timedOut,
+		Output:    output,
+		Truncated: truncated,
+		Note: "该设备未安装 tmux，已降级为直接 SSH 执行" +
+			"：不保留会话，人无法旁观，结束后也不能用 session_read 回看。" +
+			"timeout_seconds 在这里是硬超时，超时后本地 ssh 会被终止，远端命令可能随之中断。",
+	}
+	if !timedOut {
+		n := code
+		reply.ExitCode = &n
+	}
+	return toJSON(reply), false
+}
+
 func toolSessionList(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
 		Host string `json:"host"`
@@ -219,6 +278,14 @@ func toolSessionList(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}
 	if err := validateHost(args.Host); err != nil {
 		return err.Error(), true
+	}
+
+	hasTmux, err := tmuxCap.Has(ctx, args.Host)
+	if err != nil {
+		return err.Error(), true
+	}
+	if !hasTmux {
+		return noTmuxMessage(args.Host), true
 	}
 
 	stdout, stderr, code, err := runSSH(ctx, args.Host, listScript())
@@ -280,6 +347,14 @@ func toolSessionRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 		args.Lines = 5000
 	}
 
+	hasTmux, err := tmuxCap.Has(ctx, args.Host)
+	if err != nil {
+		return err.Error(), true
+	}
+	if !hasTmux {
+		return noTmuxMessage(args.Host), true
+	}
+
 	stdout, stderr, code, err := runSSH(ctx, args.Host, readScript(args.Session, args.Lines))
 	if err != nil {
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
@@ -309,6 +384,14 @@ func toolSessionKill(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}
 	if err := validateSession(args.Session); err != nil {
 		return err.Error(), true
+	}
+
+	hasTmux, err := tmuxCap.Has(ctx, args.Host)
+	if err != nil {
+		return err.Error(), true
+	}
+	if !hasTmux {
+		return noTmuxMessage(args.Host), true
 	}
 
 	if _, stderr, code, err := runSSH(ctx, args.Host, killScript(args.Session)); err != nil {
