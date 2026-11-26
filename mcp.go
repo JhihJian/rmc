@@ -151,7 +151,7 @@ func (s *Server) initialize(params json.RawMessage) map[string]any {
 			"tools": map[string]any{"listChanged": false},
 		},
 		"serverInfo": map[string]any{
-			"name":    "remote-exec-mcp",
+			"name":    "rmc",
 			"version": versionString,
 		},
 	}

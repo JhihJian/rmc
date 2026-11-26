@@ -1,4 +1,4 @@
-# remote-exec-mcp
+# rmc
 
 本目录是一个独立的 Go 项目，为 agent 提供基于 SSH + tmux 的远端执行能力，通过 stdio MCP 接入。
 
@@ -13,10 +13,10 @@
 ## 约束
 
 - 标准库足够，不引入第三方依赖。`go.mod` 保持无 require。
-- 目标设备可能没有 tmux，`remote_exec` 必须能降级为直接 SSH 执行。两条路径的语义差异（会话、可观测性、超时行为）必须在返回值里明确表达，不能静默切换。
+- 目标设备可能没有 tmux，`exec` 必须能降级为直接 SSH 执行。两条路径的语义差异（会话、可观测性、超时行为）必须在返回值里明确表达，不能静默切换。
 - 任何进入远端脚本的字符串必须经过校验或编码。宿主名和会话名走白名单正则，命令内容走 base64。不允许把外部输入直接拼进 shell 脚本。
 - 目标设备的 tmux 版本可能低至 3.2a，不能依赖 3.4 才有的选项（例如 `remain-on-exit-format`）。输出里的旧版提示行要在解析阶段过滤。
-- 单次 `remote_exec` 的固定开销约为一次 SSH 往返。不要在 Go 侧增加轮询，等待逻辑放在远端脚本里。
+- 单次 `exec` 的固定开销约为一次 SSH 往返。不要在 Go 侧增加轮询，等待逻辑放在远端脚本里。
 
 ## 检查
 
@@ -24,7 +24,7 @@
 gofmt -l .
 go vet ./...
 go test ./...
-CGO_ENABLED=0 go build -ldflags="-s -w" -o remote-exec-mcp .
+CGO_ENABLED=0 go build -ldflags="-s -w" -o rmc .
 ```
 
 改动涉及命令封装或解析时，必须同步更新 `exec_test.go`，并至少在一台真实设备上跑一次端到端验证。

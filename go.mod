@@ -1,3 +1,3 @@
-module remote-exec-mcp
+module rmc
 
 go 1.24

@@ -21,7 +21,7 @@ const maxTimeoutSeconds = 3600
 func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
-			"name": "remote_exec",
+			"name": "exec",
 			"description": "在目标设备的 tmux 会话中执行一条命令，阻塞至结束或超时，返回退出码与终端输出。" +
 				"命令通过 base64 传输，可安全携带引号、$ 和换行。" +
 				"会话默认保留，用户可用 `tmux attach -r -t <session>` 旁观或回看。",
@@ -55,7 +55,7 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "session_list",
+			"name":        "list",
 			"description": "列出目标设备上由本工具创建的 tmux 会话，包含是否已结束、最后活动时间和当前命令。",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -66,7 +66,7 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "session_read",
+			"name":        "read",
 			"description": "读取目标设备上某个会话的最近输出，包含历史缓冲。不阻塞。",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -83,7 +83,7 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "session_kill",
+			"name":        "kill",
 			"description": "结束并删除目标设备上的会话。用于清理已结束会话或中止仍在运行的任务。",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -99,14 +99,14 @@ func toolDefinitions() []map[string]any {
 
 func dispatchTool(ctx context.Context, name string, args json.RawMessage) (string, bool) {
 	switch name {
-	case "remote_exec":
-		return toolRemoteExec(ctx, args)
-	case "session_list":
-		return toolSessionList(ctx, args)
-	case "session_read":
-		return toolSessionRead(ctx, args)
-	case "session_kill":
-		return toolSessionKill(ctx, args)
+	case "exec":
+		return toolExec(ctx, args)
+	case "list":
+		return toolList(ctx, args)
+	case "read":
+		return toolRead(ctx, args)
+	case "kill":
+		return toolKill(ctx, args)
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -133,7 +133,7 @@ type execReply struct {
 
 func noTmuxMessage(host string) string {
 	return host + " 未安装 tmux，不支持会话操作。" +
-		"remote_exec 在该设备上会自动降级为直接 SSH 执行，但没有会话可列出、读取或结束。" +
+		"exec 在该设备上会自动降级为直接 SSH 执行，但没有会话可列出、读取或结束。" +
 		"如需会话能力，请在目标设备安装 tmux。"
 }
 
@@ -145,7 +145,7 @@ func toJSON(v any) string {
 	return string(data)
 }
 
-func toolRemoteExec(ctx context.Context, raw json.RawMessage) (string, bool) {
+func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args execArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "invalid arguments: " + err.Error(), true
@@ -222,7 +222,7 @@ func toolRemoteExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 			reply.ExitCode = &n
 		}
 	} else {
-		reply.Note = "命令仍在运行，输出为当前快照。可继续用 session_read 查看，或用 session_kill 中止。"
+		reply.Note = "命令仍在运行，输出为当前快照。可继续用 read 查看，或用 kill 中止。"
 	}
 
 	if !keep {
@@ -259,7 +259,7 @@ func directExec(ctx context.Context, args execArgs) (string, bool) {
 		Output:    output,
 		Truncated: truncated,
 		Note: "该设备未安装 tmux，已降级为直接 SSH 执行" +
-			"：不保留会话，人无法旁观，结束后也不能用 session_read 回看。" +
+			"：不保留会话，人无法旁观，结束后也不能用 read 回看。" +
 			"timeout_seconds 在这里是硬超时，超时后本地 ssh 会被终止，远端命令可能随之中断。",
 	}
 	if !timedOut {
@@ -269,7 +269,7 @@ func directExec(ctx context.Context, args execArgs) (string, bool) {
 	return toJSON(reply), false
 }
 
-func toolSessionList(ctx context.Context, raw json.RawMessage) (string, bool) {
+func toolList(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
 		Host string `json:"host"`
 	}
@@ -325,7 +325,7 @@ func toolSessionList(ctx context.Context, raw json.RawMessage) (string, bool) {
 	return toJSON(map[string]any{"host": args.Host, "count": len(items), "sessions": items}), false
 }
 
-func toolSessionRead(ctx context.Context, raw json.RawMessage) (string, bool) {
+func toolRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
 		Host    string `json:"host"`
 		Session string `json:"session"`
@@ -371,7 +371,7 @@ func toolSessionRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}), false
 }
 
-func toolSessionKill(ctx context.Context, raw json.RawMessage) (string, bool) {
+func toolKill(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
 		Host    string `json:"host"`
 		Session string `json:"session"`

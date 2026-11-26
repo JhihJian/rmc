@@ -1,4 +1,4 @@
-# remote-exec-mcp
+# rmc
 
 通过 SSH + tmux 给 agent 提供远端命令执行的 stdio MCP 服务。
 
@@ -12,14 +12,14 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `remote_exec` | 在目标设备执行一条命令，阻塞到结束或超时，返回退出码与终端输出。有 tmux 时会话化执行，无 tmux 时自动降级为直接 SSH 执行 |
-| `session_list` | 列出本工具创建的会话，含是否已结束、空闲秒数、当前命令 |
-| `session_read` | 读取某个会话的最近输出，不阻塞 |
-| `session_kill` | 结束并删除会话，用于清理或中止运行中的任务 |
+| `exec` | 在目标设备执行一条命令，阻塞到结束或超时，返回退出码与终端输出。有 tmux 时会话化执行，无 tmux 时自动降级为直接 SSH 执行 |
+| `list` | 列出本工具创建的会话，含是否已结束、空闲秒数、当前命令 |
+| `read` | 读取某个会话的最近输出，不阻塞 |
+| `kill` | 结束并删除会话，用于清理或中止运行中的任务 |
 
 ## 两条执行路径
 
-`remote_exec` 在每次执行前确认目标设备是否有 tmux，结果缓存 60 秒。
+`exec` 在每次执行前确认目标设备是否有 tmux，结果缓存 60 秒。
 
 | | tmux 模式 | direct 模式（降级） |
 | --- | --- | --- |
@@ -27,11 +27,11 @@
 | 返回 `mode` | `tmux` | `direct` |
 | 会话 | 保留，返回 `session` | 无，`session` 字段省略 |
 | 人旁观 | 可 `tmux attach -r` | 不可 |
-| 事后回看 | 可 `session_read` | 不可 |
+| 事后回看 | 可 `read` | 不可 |
 | `timeout_seconds` 语义 | 等待上限，超时后远端继续运行 | 硬超时，超时后本地 ssh 被终止，远端命令可能随之中断 |
 | 命令传输 | base64，穿过两层 shell | stdin 交给远端 `sh -s`，不经过命令行解析 |
 
-`session_list`、`session_read`、`session_kill` 在无 tmux 的设备上直接返回错误并说明原因，不做降级，因为没有会话这个概念。
+`list`、`read`、`kill` 在无 tmux 的设备上直接返回错误并说明原因，不做降级，因为没有会话这个概念。
 
 检测失败（主机不可达、SSH 认证失败）不会降级，而是直接报错，避免把连接问题误判成能力缺失。
 
@@ -52,7 +52,7 @@
 ## 构建
 
 ```bash
-CGO_ENABLED=0 go build -ldflags="-s -w" -o remote-exec-mcp .
+CGO_ENABLED=0 go build -ldflags="-s -w" -o rmc .
 ```
 
 单文件静态二进制，约 2.7 MB，无运行时依赖。启动约 5 毫秒，空闲 RSS 数 MB。
@@ -60,7 +60,7 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o remote-exec-mcp .
 交叉编译到 ARM64 设备：
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o remote-exec-mcp-arm64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o rmc-arm64 .
 ```
 
 ## 接入 pi
@@ -71,7 +71,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o remote-exec-m
 {
   "mcpServers": {
     "remote-exec": {
-      "command": "/path/to/remote-exec-mcp",
+      "command": "/path/to/rmc",
       "description": "通过 SSH 在远端设备执行命令与操作 tmux 会话",
       "timeout": 300
     }
@@ -79,7 +79,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o remote-exec-m
 }
 ```
 
-`timeout` 需要大于 `remote_exec` 的 `timeout_seconds`。pi 默认单请求 60 秒，工具默认阻塞 120 秒，不调整会导致客户端先超时。
+`timeout` 需要大于 `exec` 的 `timeout_seconds`。pi 默认单请求 60 秒，工具默认阻塞 120 秒，不调整会导致客户端先超时。
 
 stdio 方式不需要常驻服务、不需要端口、不需要 token，pi 启动时拉起进程，会话结束进程退出。
 
@@ -125,8 +125,8 @@ ssh -t nm21 'tmux attach -r -t ret-a1b2c3d4'
 
 ## 限制
 
-- 一次 `remote_exec` 只能跑一条命令。需要多条命令时用 `sh -c` 或写成复合命令，一个任务一个会话，不要复用会话连续发命令（那样会丢失上次的输出）。
-- 超时后远端命令仍在运行，工具返回当前输出快照并给出提示。要继续看用 `session_read`，要中止用 `session_kill`。
+- 一次 `exec` 只能跑一条命令。需要多条命令时用 `sh -c` 或写成复合命令，一个任务一个会话，不要复用会话连续发命令（那样会丢失上次的输出）。
+- 超时后远端命令仍在运行，工具返回当前输出快照并给出提示。要继续看用 `read`，要中止用 `kill`。
 - 输出上限 96 KiB，超出截断并标记，避免撑爆 agent 上下文。
 - 不提供文件传输。传文件用 `scp`，或者让命令内部处理。
 
@@ -143,8 +143,8 @@ go test ./...
 二进制安装到 `~/.local/bin`，与源码目录分离，`mcp.json` 指向安装后的位置：
 
 ```bash
-CGO_ENABLED=0 go build -ldflags="-s -w" -o remote-exec-mcp .
-install -m 755 remote-exec-mcp ~/.local/bin/remote-exec-mcp
+CGO_ENABLED=0 go build -ldflags="-s -w" -o rmc .
+install -m 755 rmc ~/.local/bin/rmc
 ```
 
 更新后需要重启 pi 或执行 `/reload`，MCP 服务才会用上新版本。
