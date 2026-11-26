@@ -19,6 +19,10 @@ const (
 
 	sessionPrefix = "ret-"
 
+	// managedOption 是本工具打在自建会话上的 tmux 用户选项名，值为 1。
+	// 用选项而不是会话名前缀判断归属，用户自定义会话名也能被 list 看到。
+	managedOption = "@rmc"
+
 	// 执行模式。tmux 模式提供会话存活与可观测性；direct 模式在目标设备无 tmux 时使用。
 	modeTmux   = "tmux"
 	modeDirect = "direct"
@@ -129,8 +133,9 @@ func DetectTmuxScript() string {
 	return "command -v tmux >/dev/null 2>&1 && echo yes || echo no\n"
 }
 
-// startScript 构造「创建会话 + 设 remain-on-exit + 用 base64 命令替换 pane」的一次调用。
+// startScript 构造「创建会话 + 设 remain-on-exit + 标记归属 + 用 base64 命令替换 pane」的脚本。
 // 命令内容经 base64 传输，同时穿过 SSH 与 tmux 两层 shell 而不需要转义。
+// remain-on-exit 只设在本会话窗口上，归属标记只设在本会话上，都不碰目标机的全局配置。
 func startScript(session, command string, timeoutSeconds int) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
 	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
@@ -139,9 +144,10 @@ func startScript(session, command string, timeoutSeconds int) string {
 	}
 
 	var b strings.Builder
-	b.WriteString("tmux new-session -d -s '" + session + "' \\; ")
-	b.WriteString("set-option -g remain-on-exit on \\; ")
-	b.WriteString("respawn-pane -k -t '" + session + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
+	b.WriteString("tmux new-session -d -s '" + session + "' || exit 1\n")
+	b.WriteString("tmux set-window-option -t '" + session + ":0' remain-on-exit on\n")
+	b.WriteString("tmux set-option -t '" + session + "' " + managedOption + " 1\n")
+	b.WriteString("tmux respawn-pane -k -t '" + session + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
 	b.WriteString("n=0\n")
 	b.WriteString("while : ; do\n")
 	b.WriteString("  st=$(tmux display -p -t '" + session + "' '#{pane_dead} #{pane_dead_status}' 2>/dev/null) || { echo \"" + statusMarker + " 2 -\"; break; }\n")
@@ -213,10 +219,10 @@ func cleanOutput(raw string) (string, bool) {
 	return out, false
 }
 
-// listScript 列出本工具创建的会话，按活动时间倒序。
+// listScript 列出本工具创建的会话。归属用会话选项判断，与会话名无关。
 func listScript() string {
-	return "tmux list-sessions -F '#{session_name}\t#{pane_dead}\t#{session_activity}\t#{pane_current_command}' 2>/dev/null | grep '^" +
-		sessionPrefix + "' || true\n"
+	return "tmux list-sessions -F '#{session_name}\t#{pane_dead}\t#{session_activity}\t#{pane_current_command}\t#{" +
+		managedOption + "}' 2>/dev/null || true\n"
 }
 
 type sessionInfo struct {
@@ -234,7 +240,11 @@ func parseSessionList(raw string) []sessionInfo {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		if len(fields) < 4 {
+		if len(fields) < 5 {
+			continue
+		}
+		// 未带归属标记的会话不属于本工具，跳过。
+		if fields[4] != "1" {
 			continue
 		}
 		out = append(out, sessionInfo{

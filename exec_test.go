@@ -74,6 +74,22 @@ func TestStartScriptEmbeddsBase64Only(t *testing.T) {
 	}
 }
 
+func TestStartScriptKeepsHostGlobals(t *testing.T) {
+	// remain-on-exit 与归属标记只能落在本工具自己的会话上，不能改目标机的全局配置。
+	script := startScript("mine", "true", 10)
+	if strings.Contains(script, "set-option -g") {
+		t.Fatal("script must not touch global tmux options")
+	}
+	for _, want := range []string{
+		"set-window-option -t 'mine:0' remain-on-exit on",
+		"set-option -t 'mine' " + managedOption + " 1",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q", want)
+		}
+	}
+}
+
 func TestStartScriptTimeoutTicks(t *testing.T) {
 	cases := map[int]string{
 		1:   "-ge 5",
@@ -156,15 +172,19 @@ func TestCleanOutputTruncates(t *testing.T) {
 }
 
 func TestParseSessionList(t *testing.T) {
-	raw := "ret-a\t0\t1795693592\tbash\nret-b\t1\t1795693600\t\n\n"
+	// 最后一段是归属标记：只有带标记的会话才属于本工具，与会话名无关。
+	raw := "ret-a\t0\t1795693592\tbash\t1\n" +
+		"mcp-test\t0\t1795693600\tbash\t1\n" +
+		"other\t0\t1795693601\tbash\t\n" +
+		"devnull_guard\t1\t1795693610\tsh\t0\n\n"
 	got := parseSessionList(raw)
 	if len(got) != 2 {
-		t.Fatalf("got %d sessions, want 2", len(got))
+		t.Fatalf("got %d sessions, want 2: %+v", len(got), got)
 	}
 	if got[0].Name != "ret-a" || got[0].Dead {
 		t.Errorf("first = %+v", got[0])
 	}
-	if got[1].Name != "ret-b" || !got[1].Dead {
+	if got[1].Name != "mcp-test" || got[1].Dead {
 		t.Errorf("second = %+v", got[1])
 	}
 }
