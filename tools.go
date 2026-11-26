@@ -55,7 +55,7 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "list",
+			"name":        "ls",
 			"description": "列出目标设备上由本工具创建的 tmux 会话，包含是否已结束、最后活动时间和当前命令。",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -101,8 +101,8 @@ func dispatchTool(ctx context.Context, name string, args json.RawMessage) (strin
 	switch name {
 	case "exec":
 		return toolExec(ctx, args)
-	case "list":
-		return toolList(ctx, args)
+	case "ls":
+		return toolLs(ctx, args)
 	case "read":
 		return toolRead(ctx, args)
 	case "kill":
@@ -269,7 +269,7 @@ func directExec(ctx context.Context, args execArgs) (string, bool) {
 	return toJSON(reply), false
 }
 
-func toolList(ctx context.Context, raw json.RawMessage) (string, bool) {
+func toolLs(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
 		Host string `json:"host"`
 	}
