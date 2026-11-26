@@ -137,3 +137,14 @@ go test ./...
 ```
 
 单元测试覆盖参数校验、base64 封装不泄漏原始命令、状态解析、提示行过滤、截断和会话名生成。
+
+## 部署
+
+二进制安装到 `~/.local/bin`，与源码目录分离，`mcp.json` 指向安装后的位置：
+
+```bash
+CGO_ENABLED=0 go build -ldflags="-s -w" -o remote-exec-mcp .
+install -m 755 remote-exec-mcp ~/.local/bin/remote-exec-mcp
+```
+
+更新后需要重启 pi 或执行 `/reload`，MCP 服务才会用上新版本。
