@@ -53,11 +53,20 @@
 
 **输出用 `capture-pane -p -S -` 取全历史。** 默认的 `capture-pane` 只给可见屏（约 23 行），加 `-S -` 才能拿到完整缓冲。旧版 tmux 在 `remain-on-exit` 时插入的 `Pane is dead (...)` 提示行会被过滤掉。
 
-## 构建
+## 构建与安装
+
+```bash
+make install   # 构建并安装到 ~/.local/bin/rmc
+```
+
+等价于：
 
 ```bash
 CGO_ENABLED=0 go build -ldflags="-s -w" -o rmc .
+install -m 0755 rmc ~/.local/bin/rmc
 ```
+
+`~/.local/bin` 在 PATH 里，安装后配置直接写 `"command": "rmc"` 即可。
 
 单文件静态二进制，约 2.7 MB，无运行时依赖。启动约 5 毫秒，空闲 RSS 数 MB。
 
@@ -69,18 +78,25 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o rmc-arm64 .
 
 ## 接入 pi
 
-写入 `~/.pi/agent/mcp.json`：
+先 `make install`，再写入 `~/.pi/agent/mcp.json`：
 
 ```json
 {
   "mcpServers": {
-    "remote-exec": {
-      "command": "/path/to/rmc",
-      "description": "通过 SSH 在远端设备执行命令与操作 tmux 会话",
+    "rmc": {
+      "command": "rmc",
+      "description": "通过 SSH 在远端设备执行命令与操作 tmux 会话，设备清单取自 ~/.ssh/config",
+      "exposure": "direct",
       "timeout": 300
     }
   }
 }
+```
+
+也可以用命令行添加：
+
+```bash
+pi mcp add rmc --command rmc --timeout 300
 ```
 
 `timeout` 需要大于 `exec` 的 `timeout_seconds`。pi 默认单请求 60 秒，工具默认阻塞 120 秒，不调整会导致客户端先超时。
