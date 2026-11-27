@@ -24,7 +24,8 @@ func toolDefinitions() []map[string]any {
 			"name": "exec",
 			"description": "在目标设备的 tmux 会话中执行一条命令，阻塞至结束或超时，返回退出码与终端输出。" +
 				"命令通过 base64 传输，可安全携带引号、$ 和换行。" +
-				"已结束的会话默认立即删除；命令仍在运行或 keep=true 时会话保留，可用 `tmux attach -r -t <session>` 旁观或回看。",
+				"自动命名的会话结束即清理；显式传 session 名则复用同一窗口反复执行，会话保留供人 attach 旁观和 read 回看，用完用 kill 删除。" +
+				"复用同名会话会中止上一条还在跑的命令，重入不会残留旧输出。用户自建的会话会被拒绝复用或删除。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -176,6 +177,12 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	if args.Keep != nil {
 		keep = *args.Keep
 	}
+	// 显式命名 = 声明持久意图，会话保留供人旁观和回看；显式 keep=false 压过这个默认，
+	// 用于「固定窗口跑完即清」的一次性场景。
+	named := args.Session != ""
+	if named && args.Keep == nil {
+		keep = true
+	}
 
 	// Go 侧超时留出余量，让远端等待先返回结论。
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second+20*time.Second)
@@ -223,6 +230,8 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		}
 		if !res.Kept {
 			reply.Note = "命令已结束，会话已清理。"
+		} else if named {
+			reply.Note = "命令已结束，命名会话已保留。可传同名 session 复用同一窗口，用完后用 kill 删除。"
 		}
 	} else {
 		reply.Note = "命令仍在运行，会话已保留，输出为当前快照。可继续用 read 查看，或用 kill 中止。"
@@ -394,6 +403,9 @@ func toolKill(ctx context.Context, raw json.RawMessage) (string, bool) {
 	if _, stderr, code, err := runSSH(ctx, args.Host, killScript(args.Session)); err != nil {
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
 	} else if code != 0 {
+		if code == 3 {
+			return fmt.Sprintf("会话 %s 不归本工具管理（缺少归属标记），拒绝删除。", args.Session), true
+		}
 		return strings.TrimSpace(stderr), true
 	}
 	return toJSON(map[string]any{"host": args.Host, "session": args.Session, "killed": true}), false

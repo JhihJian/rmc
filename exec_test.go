@@ -119,6 +119,40 @@ func TestStartScriptAutoCleanup(t *testing.T) {
 	}
 }
 
+func TestStartScriptReuseAndGuard(t *testing.T) {
+	script := startScript("work", "true", 10, true)
+
+	// 复用探测必须用 list-sessions + 精确名比对，不能用 -t 探测，避开前缀误命中。
+	if !strings.Contains(script, "list-sessions -F '#S|#{"+managedOption+"}'") {
+		t.Error("script must probe ownership via list-sessions")
+	}
+	if !strings.Contains(script, `'$1==n{print $2+0; exit}'`) {
+		t.Error("ownership probe must compare exact session name")
+	}
+
+	// 已存在但无归属标记：拒绝复用，不得对会话执行任何写操作。
+	if !strings.Contains(script, `then echo "`+statusMarker+` 3`) {
+		t.Fatal("script must reject foreign sessions with status 3")
+	}
+}
+
+func TestKillScriptGuard(t *testing.T) {
+	script := killScript("work")
+	if !strings.Contains(script, `'$1==n{print $2+0; exit}'`) {
+		t.Error("kill must probe ownership via exact name match")
+	}
+	if !strings.Contains(script, `!= "1"`) || !strings.Contains(script, "exit 3") {
+		t.Error("kill must refuse sessions without the managed marker")
+	}
+}
+
+func TestParseStartResultRejectsForeign(t *testing.T) {
+	raw := statusMarker + " 3 -\n"
+	if _, err := parseStartResult("mine", raw, true); err == nil {
+		t.Fatal("status 3 must be an error")
+	}
+}
+
 func TestParseStartResult(t *testing.T) {
 	raw := strings.Join([]string{
 		"some noise",
