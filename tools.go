@@ -125,7 +125,6 @@ type execReply struct {
 	TimedOut  bool   `json:"timed_out"`
 	Output    string `json:"output"`
 	Truncated bool   `json:"truncated,omitempty"`
-	Note      string `json:"note,omitempty"`
 }
 
 func noTmuxMessage(host string) string {
@@ -162,9 +161,8 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 
 	session := instanceSession
 	slots := slotsFor(args.Host)
-	// reclaim=true 表示窗口可能有 orphan 旧命令在跑，复用即声明中止它；
-	// 脚本动作与空闲窗口一致（respawn-pane -k），仅在返回 note 中体现。
-	window, reclaim := slots.acquire()
+	// reclaim=true 表示窗口可能有 orphan 旧命令在跑，复用即声明中止它（respawn-pane -k）。
+	window, _ := slots.acquire()
 	if window < 0 {
 		return "并发已满（上限 " + strconv.Itoa(maxSlots) + "）。" + slots.busyReport() +
 			"\n可先 read 读取已完成窗口的输出，或 kill 指定 window 结束单个任务后重试。", true
@@ -234,19 +232,13 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		if n, convErr := strconv.Atoi(resp.ExitCode); convErr == nil {
 			reply.ExitCode = &n
 		}
-		if reclaim {
-			reply.Note = fmt.Sprintf("命令已结束。窗口 %d 原有后台任务已被本次执行中止。", window)
-		} else {
-			reply.Note = fmt.Sprintf("命令已结束，窗口 %d 空闲可复用。", window)
-		}
-	} else {
-		reply.Note = fmt.Sprintf("命令仍在窗口 %d 运行，窗口转为后台保留。可继续用 read 查看，或用 kill 中止。", window)
 	}
 	return toJSON(reply), false
 }
 
 // directExec 在目标设备没有 tmux 时降级为直接 SSH 执行。
 // 命令经 stdin 交给远端 sh -s，不经命令行解析，也不需要 base64。
+// 降级语义差异由 mode=direct 与 timed_out 表达，工具 description 已说明限制，不在返回值里附加提示文本。
 func directExec(ctx context.Context, args execArgs) (string, bool) {
 	stdout, stderr, code, err := runSSHStdin(ctx, args.Host, args.Command)
 
@@ -269,9 +261,6 @@ func directExec(ctx context.Context, args execArgs) (string, bool) {
 		TimedOut:  timedOut,
 		Output:    output,
 		Truncated: truncated,
-		Note: "该设备未安装 tmux，已降级为直接 SSH 执行" +
-			"：不保留会话，人无法旁观，结束后也不能用 read 回看。" +
-			"timeout_seconds 在这里是硬超时，超时后本地 ssh 会被终止，远端命令可能随之中断。",
 	}
 	if !timedOut {
 		n := code
