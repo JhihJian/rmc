@@ -35,27 +35,23 @@ func TestValidateSession(t *testing.T) {
 	}
 }
 
-func TestNewSessionName(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 100; i++ {
-		name := newSessionName()
-		if !strings.HasPrefix(name, sessionPrefix) {
-			t.Fatalf("name %q missing prefix", name)
-		}
-		if err := validateSession(name); err != nil {
-			t.Fatalf("generated name %q invalid: %v", name, err)
-		}
-		if seen[name] {
-			t.Fatalf("duplicate name %q", name)
-		}
-		seen[name] = true
+func TestInstanceSessionStable(t *testing.T) {
+	if !strings.HasPrefix(instanceSession, sessionPrefix) {
+		t.Fatalf("instance session %q missing prefix", instanceSession)
+	}
+	if err := validateSession(instanceSession); err != nil {
+		t.Fatalf("instance session %q invalid: %v", instanceSession, err)
+	}
+	other := newInstanceSession()
+	if other == instanceSession {
+		t.Fatal("two instances must get different session names")
 	}
 }
 
 func TestStartScriptEmbeddsBase64Only(t *testing.T) {
 	// 命令里的 shell 元字符不能直接出现在脚本里，只能以 base64 形式出现。
 	dangerous := `echo "a b" ; rm -rf /tmp/x && echo $HOME 'quote'`
-	script := startScript("ret-test", dangerous, 10, true)
+	script := startScript("ret-test", 0, dangerous, 10)
 
 	if strings.Contains(script, "rm -rf") {
 		t.Fatal("raw command leaked into script")
@@ -76,12 +72,12 @@ func TestStartScriptEmbeddsBase64Only(t *testing.T) {
 
 func TestStartScriptKeepsHostGlobals(t *testing.T) {
 	// remain-on-exit 与归属标记只能落在本工具自己的会话上，不能改目标机的全局配置。
-	script := startScript("mine", "true", 10, true)
+	script := startScript("mine", 2, "true", 10)
 	if strings.Contains(script, "set-option -g") {
 		t.Fatal("script must not touch global tmux options")
 	}
 	for _, want := range []string{
-		"set-window-option -t 'mine:0' remain-on-exit on",
+		"set-window-option -t 'mine:2' remain-on-exit on",
 		"set-option -t 'mine' " + managedOption + " 1",
 	} {
 		if !strings.Contains(script, want) {
@@ -98,29 +94,29 @@ func TestStartScriptTimeoutTicks(t *testing.T) {
 		-5:  "-ge 1",
 	}
 	for seconds, want := range cases {
-		script := startScript("ret-x", "true", seconds, false)
+		script := startScript("ret-x", 1, "true", seconds)
 		if !strings.Contains(script, want) {
 			t.Errorf("timeout %d: want %q in script", seconds, want)
 		}
 	}
 }
 
-func TestStartScriptAutoCleanup(t *testing.T) {
-	// keep=false：已结束的会话由远端脚本就地删除，且必须以防务方式仅针对已结束分支执行。
-	script := startScript("ret-x", "true", 10, false)
-	if !strings.Contains(script, `if [ "$dead" = "1" ]; then tmux kill-session -t 'ret-x'`) {
-		t.Error("keep=false script must delete finished session on the remote side")
+func TestStartScriptWindowLifecycle(t *testing.T) {
+	// 窗口生命周期由槽位状态管理：脚本不再包含清理逻辑，删除只发生在 kill 与复用清空。
+	script := startScript("ret-x", 3, "true", 10)
+	if strings.Contains(script, "kill-window") || strings.Contains(script, "kill-session") {
+		t.Error("start script must not delete windows; lifecycle is owned by slot states")
 	}
-
-	// keep=true：脚本不应包含任何删除逻辑。
-	kept := startScript("ret-x", "true", 10, true)
-	if strings.Contains(kept, "kill-session") {
-		t.Error("keep=true script must not kill the session")
+	if !strings.Contains(script, "list-windows -t 'ret-x' -F '#I'") {
+		t.Error("script must rebuild missing windows")
+	}
+	if !strings.Contains(script, "new-window -d -t 'ret-x:3'") {
+		t.Error("script must create window via session:index target")
 	}
 }
 
 func TestStartScriptReuseAndGuard(t *testing.T) {
-	script := startScript("work", "true", 10, true)
+	script := startScript("work", 0, "true", 10)
 
 	// 复用探测必须用 list-sessions + 精确名比对，不能用 -t 探测，避开前缀误命中。
 	if !strings.Contains(script, "list-sessions -F '#S|#{"+managedOption+"}'") {
@@ -137,18 +133,87 @@ func TestStartScriptReuseAndGuard(t *testing.T) {
 }
 
 func TestKillScriptGuard(t *testing.T) {
-	script := killScript("work")
+	script := killScript("work", -1)
 	if !strings.Contains(script, `'$1==n{print $2+0; exit}'`) {
 		t.Error("kill must probe ownership via exact name match")
 	}
-	if !strings.Contains(script, `!= "1"`) || !strings.Contains(script, "exit 3") {
-		t.Error("kill must refuse sessions without the managed marker")
+	if !strings.Contains(script, `= "0"`) || !strings.Contains(script, "exit 3") {
+		t.Error("kill must refuse existing sessions without the managed marker")
+	}
+	if !strings.Contains(script, "then exit 0") {
+		t.Error("kill must be idempotent when the session is absent")
+	}
+	if !strings.Contains(script, "kill-session -t 'work'") {
+		t.Error("whole-session kill must kill the session")
+	}
+	if strings.Contains(script, "kill-window") {
+		t.Error("whole-session kill must not use kill-window")
+	}
+
+	win := killScript("work", 2)
+	if !strings.Contains(win, "kill-window -t 'work:2'") {
+		t.Error("window kill must target session:window")
+	}
+	if strings.Contains(win, "kill-session") {
+		t.Error("window kill must not kill the session")
+	}
+}
+
+func TestSlotsAcquireRelease(t *testing.T) {
+	m := &hostSlots{last: -1}
+	for i := 0; i < maxSlots; i++ {
+		w, reclaim := m.acquire()
+		if w != i || reclaim {
+			t.Fatalf("acquire %d: got window %d reclaim %v", i, w, reclaim)
+		}
+	}
+	if w, _ := m.acquire(); w != -1 {
+		t.Fatal("acquire on full table must fail")
+	}
+	// 超时转 orphan 后可以被回收复用。
+	m.release(2, slotOrphan)
+	w, reclaim := m.acquire()
+	if w != 2 || !reclaim {
+		t.Fatalf("orphan reclaim: got window %d reclaim %v", w, reclaim)
+	}
+	// 全 in-flight 时仍拒绝。
+	if w, _ := m.acquire(); w != -1 {
+		t.Fatal("acquire with all in-flight must fail")
+	}
+}
+
+func TestSlotsBusyReport(t *testing.T) {
+	m := &hostSlots{last: -1}
+	if msg := m.busyReport(); msg != "" {
+		t.Fatalf("empty table: %q", msg)
+	}
+	for i := 0; i < maxSlots; i++ {
+		m.acquire()
+	}
+	m.release(1, slotOrphan)
+	msg := m.busyReport()
+	if !strings.Contains(msg, "window 0") || !strings.Contains(msg, "window 1") {
+		t.Errorf("busy report = %q", msg)
+	}
+}
+
+func TestSlotsSessionGoneAndDrop(t *testing.T) {
+	m := &hostSlots{last: -1}
+	m.acquire()
+	m.sessionGone()
+	if w, _ := m.acquire(); w != 0 {
+		t.Fatal("sessionGone must reset all slots")
+	}
+	m.release(0, slotOrphan)
+	m.dropWindow(0)
+	if w, _ := m.acquire(); w != 0 {
+		t.Fatal("dropWindow must free the slot")
 	}
 }
 
 func TestParseStartResultRejectsForeign(t *testing.T) {
 	raw := statusMarker + " 3 -\n"
-	if _, err := parseStartResult("mine", raw, true); err == nil {
+	if _, err := parseStartResult("mine", raw); err == nil {
 		t.Fatal("status 3 must be an error")
 	}
 }
@@ -162,7 +227,7 @@ func TestParseStartResult(t *testing.T) {
 		"line two",
 	}, "\n")
 
-	res, err := parseStartResult("ret-a", raw, true)
+	res, err := parseStartResult("ret-a", raw)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -175,23 +240,14 @@ func TestParseStartResult(t *testing.T) {
 	if res.Output != "line one\nline two" {
 		t.Errorf("output = %q", res.Output)
 	}
-	if !res.Kept {
-		t.Error("keep=true must keep the session")
-	}
-
-	// keep=false 且已结束：会话已被远端删除，Kept 应为 false。
-	res, err = parseStartResult("ret-a", raw, false)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if res.Kept {
-		t.Error("keep=false with dead session must not be kept")
+	if res.Status != "1" {
+		t.Errorf("status = %q, want 1", res.Status)
 	}
 }
 
 func TestParseStartResultStillRunning(t *testing.T) {
 	raw := statusMarker + " 0 -\n" + outputMarker + "\npartial"
-	res, err := parseStartResult("ret-b", raw, false)
+	res, err := parseStartResult("ret-b", raw)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -201,14 +257,13 @@ func TestParseStartResultStillRunning(t *testing.T) {
 	if res.Output != "partial" {
 		t.Errorf("output = %q", res.Output)
 	}
-	// 仍在运行的会话必须保留，不管 keep 是什么。
-	if !res.Kept {
-		t.Error("running session must always be kept")
+	if res.Status != "0" {
+		t.Errorf("status = %q, want 0", res.Status)
 	}
 }
 
 func TestParseStartResultMissingStatus(t *testing.T) {
-	if _, err := parseStartResult("ret-c", "garbage only", true); err == nil {
+	if _, err := parseStartResult("ret-c", "garbage only"); err == nil {
 		t.Fatal("want error when status marker is absent")
 	}
 }

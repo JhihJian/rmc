@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const versionString = "0.1.0"
+const versionString = "0.2.0"
 
 // tmuxCap 记录各设备是否具备 tmux，用于选择执行路径。
 var tmuxCap = newTmuxCapability()
@@ -24,8 +24,9 @@ func toolDefinitions() []map[string]any {
 			"name": "exec",
 			"description": "在目标设备的 tmux 会话中执行一条命令，阻塞至结束或超时，返回退出码与终端输出。" +
 				"命令通过 base64 传输，可安全携带引号、$ 和换行。" +
-				"自动命名的会话结束即清理；显式传 session 名则复用同一窗口反复执行，会话保留供人 attach 旁观和 read 回看，用完用 kill 删除。" +
-				"复用同名会话会中止上一条还在跑的命令，重入不会残留旧输出。用户自建的会话会被拒绝复用或删除。",
+				"无需传会话参数：本进程自动使用专属 tmux 会话，跨调用持续复用同一组窗口，人可 attach 旁观全程。" +
+				"并发命令自动分配最多 " + strconv.Itoa(maxSlots) + " 个窗口；窗口满时返回各窗口状态，用 read/kill 处理后重试。" +
+				"复用窗口会中止上一条还在跑的命令；窗口输出可能被后续命令清空，需要留存请及时 read。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -39,17 +40,8 @@ func toolDefinitions() []map[string]any {
 					},
 					"timeout_seconds": map[string]any{
 						"type":        "integer",
-						"description": "阻塞等待上限，超时后返回当前输出且会话继续运行。默认 120",
+						"description": "阻塞等待上限，超时后返回当前输出且命令继续运行。默认 120",
 						"default":     120,
-					},
-					"session": map[string]any{
-						"type":        "string",
-						"description": "会话名，仅限字母数字下划线和短横线。省略时自动生成 ret- 前缀名",
-					},
-					"keep": map[string]any{
-						"type":        "boolean",
-						"description": "结束后是否保留会话供观测，默认 false，即结束即清理。仍运行的命令不受影响，会话一律保留",
-						"default":     false,
 					},
 				},
 				"required": []string{"host", "command"},
@@ -57,7 +49,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "list",
-			"description": "列出目标设备上由本工具创建的 tmux 会话，包含是否已结束、最后活动时间和当前命令。",
+			"description": "列出目标设备上的 tmux 会话，包含是否已结束、最后活动时间和当前命令。本进程的专属会话在其中以 ret- 开头。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -68,31 +60,37 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "read",
-			"description": "读取目标设备上某个会话的最近输出，包含历史缓冲。不阻塞。",
+			"description": "读取本进程专属 tmux 会话中某个窗口的最近输出，包含历史缓冲。不阻塞。默认读最近一次 exec 的窗口。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"host":    map[string]any{"type": "string", "description": "SSH 别名"},
-					"session": map[string]any{"type": "string", "description": "会话名"},
+					"host": map[string]any{"type": "string", "description": "SSH 别名"},
+					"window": map[string]any{
+						"type":        "integer",
+						"description": "窗口号 0-" + strconv.Itoa(maxSlots-1) + "，来自 exec 返回的 window 字段。省略时默认最近一次 exec 的窗口",
+					},
 					"lines": map[string]any{
 						"type":        "integer",
 						"description": "向上回溯的行数，默认 200",
 						"default":     200,
 					},
 				},
-				"required": []string{"host", "session"},
+				"required": []string{"host"},
 			},
 		},
 		{
 			"name":        "kill",
-			"description": "结束并删除目标设备上的会话。用于清理已结束会话或中止仍在运行的任务。",
+			"description": "结束本进程专属会话中的任务。传 window 结束单个窗口（0-" + strconv.Itoa(maxSlots-1) + "，默认最近一次 exec 的窗口）；省略 window 时删除整个会话（中止全部窗口任务）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"host":    map[string]any{"type": "string", "description": "SSH 别名"},
-					"session": map[string]any{"type": "string", "description": "会话名"},
+					"host": map[string]any{"type": "string", "description": "SSH 别名"},
+					"window": map[string]any{
+						"type":        "integer",
+						"description": "窗口号 0-" + strconv.Itoa(maxSlots-1) + "，只结束该窗口。省略时删除整个会话（中止全部窗口任务）",
+					},
 				},
-				"required": []string{"host", "session"},
+				"required": []string{"host"},
 			},
 		},
 	}
@@ -117,16 +115,14 @@ type execArgs struct {
 	Host           string `json:"host"`
 	Command        string `json:"command"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
-	Session        string `json:"session"`
-	Keep           *bool  `json:"keep"`
 }
 
 type execReply struct {
 	Mode      string `json:"mode"`
-	Session   string `json:"session,omitempty"`
+	Session   string `json:"session"`
+	Window    *int   `json:"window"`
 	ExitCode  *int   `json:"exit_code"`
 	TimedOut  bool   `json:"timed_out"`
-	Kept      bool   `json:"kept"`
 	Output    string `json:"output"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Note      string `json:"note,omitempty"`
@@ -164,26 +160,15 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		args.TimeoutSeconds = maxTimeoutSeconds
 	}
 
-	session := args.Session
-	if session == "" {
-		session = newSessionName()
-	} else {
-		if err := validateSession(session); err != nil {
-			return err.Error(), true
-		}
+	session := instanceSession
+	slots := slotsFor(args.Host)
+	// reclaim=true 表示窗口可能有 orphan 旧命令在跑，复用即声明中止它；
+	// 脚本动作与空闲窗口一致（respawn-pane -k），仅在返回 note 中体现。
+	window, reclaim := slots.acquire()
+	if window < 0 {
+		return "并发已满（上限 " + strconv.Itoa(maxSlots) + "）。" + slots.busyReport() +
+			"\n可先 read 读取已完成窗口的输出，或 kill 指定 window 结束单个任务后重试。", true
 	}
-
-	keep := false
-	if args.Keep != nil {
-		keep = *args.Keep
-	}
-	// 显式命名 = 声明持久意图，会话保留供人旁观和回看；显式 keep=false 压过这个默认，
-	// 用于「固定窗口跑完即清」的一次性场景。
-	named := args.Session != ""
-	if named && args.Keep == nil {
-		keep = true
-	}
-
 	// Go 侧超时留出余量，让远端等待先返回结论。
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second+20*time.Second)
 	defer cancel()
@@ -193,17 +178,21 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return err.Error(), true
 	}
 	if !hasTmux {
-		// 直连模式没有「远端继续运行」这回事，timeout_seconds 就是硬超时。
+		// 直连模式不占窗口槽位，timeout_seconds 就是硬超时。
+		slots.release(window, slotFree)
 		directCtx, directCancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second)
 		defer directCancel()
 		return directExec(directCtx, args)
 	}
 
-	stdout, stderr, code, err := runSSH(callCtx, args.Host, startScript(session, args.Command, args.TimeoutSeconds, keep))
+	stdout, stderr, code, err := runSSH(callCtx, args.Host, startScript(session, window, args.Command, args.TimeoutSeconds))
 	if err != nil {
+		slots.release(window, slotOrphan)
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
 	}
 	if code != 0 {
+		// 远端脚本失败早于任何命令启动，窗口无任务，释放为空闲。
+		slots.release(window, slotFree)
 		msg := strings.TrimSpace(stderr)
 		if msg == "" {
 			msg = strings.TrimSpace(stdout)
@@ -211,30 +200,47 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return fmt.Sprintf("remote script exited %d: %s", code, msg), true
 	}
 
-	res, err := parseStartResult(session, stdout, keep)
+	resp, err := parseStartResult(session, stdout)
 	if err != nil {
+		slots.release(window, slotOrphan)
 		return err.Error(), true
 	}
 
-	reply := execReply{
-		Mode:      res.Mode,
-		Session:   res.Session,
-		TimedOut:  !res.Dead,
-		Kept:      res.Kept,
-		Output:    res.Output,
-		Truncated: res.Truncated,
+	if resp.Status == "2" {
+		// tmux 基建错误：实例会话已被删除（人工清理或并发 kill），全部槽位复位。
+		slots.sessionGone()
+		reply := execReply{Mode: resp.Mode, Session: resp.Session}
+		return toJSON(reply), false
 	}
-	if res.Dead {
-		if n, convErr := strconv.Atoi(res.ExitCode); convErr == nil {
+	switch resp.Status {
+	case "1":
+		// 命令已结束，窗口回收为空闲。
+		slots.release(window, slotFree)
+	default:
+		// 超时仍在运行：转 orphan，由下次满载回收。
+		slots.release(window, slotOrphan)
+	}
+
+	w := window
+	reply := execReply{
+		Mode:      resp.Mode,
+		Session:   resp.Session,
+		Window:    &w,
+		TimedOut:  !resp.Dead,
+		Output:    resp.Output,
+		Truncated: resp.Truncated,
+	}
+	if resp.Dead {
+		if n, convErr := strconv.Atoi(resp.ExitCode); convErr == nil {
 			reply.ExitCode = &n
 		}
-		if !res.Kept {
-			reply.Note = "命令已结束，会话已清理。"
-		} else if named {
-			reply.Note = "命令已结束，命名会话已保留。可传同名 session 复用同一窗口，用完后用 kill 删除。"
+		if reclaim {
+			reply.Note = fmt.Sprintf("命令已结束。窗口 %d 原有后台任务已被本次执行中止。", window)
+		} else {
+			reply.Note = fmt.Sprintf("命令已结束，窗口 %d 空闲可复用。", window)
 		}
 	} else {
-		reply.Note = "命令仍在运行，会话已保留，输出为当前快照。可继续用 read 查看，或用 kill 中止。"
+		reply.Note = fmt.Sprintf("命令仍在窗口 %d 运行，窗口转为后台保留。可继续用 read 查看，或用 kill 中止。", window)
 	}
 	return toJSON(reply), false
 }
@@ -260,7 +266,6 @@ func directExec(ctx context.Context, args execArgs) (string, bool) {
 
 	reply := execReply{
 		Mode:      modeDirect,
-		Kept:      false,
 		TimedOut:  timedOut,
 		Output:    output,
 		Truncated: truncated,
@@ -333,9 +338,9 @@ func toolList(ctx context.Context, raw json.RawMessage) (string, bool) {
 
 func toolRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
-		Host    string `json:"host"`
-		Session string `json:"session"`
-		Lines   int    `json:"lines"`
+		Host   string `json:"host"`
+		Window *int   `json:"window"`
+		Lines  int    `json:"lines"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "invalid arguments: " + err.Error(), true
@@ -343,7 +348,8 @@ func toolRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 	if err := validateHost(args.Host); err != nil {
 		return err.Error(), true
 	}
-	if err := validateSession(args.Session); err != nil {
+	window, err := resolveWindow(args.Host, args.Window)
+	if err != nil {
 		return err.Error(), true
 	}
 	if args.Lines <= 0 {
@@ -361,7 +367,7 @@ func toolRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return noTmuxMessage(args.Host), true
 	}
 
-	stdout, stderr, code, err := runSSH(ctx, args.Host, readScript(args.Session, args.Lines))
+	stdout, stderr, code, err := runSSH(ctx, args.Host, readScript(instanceSession, window, args.Lines))
 	if err != nil {
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
 	}
@@ -371,7 +377,8 @@ func toolRead(ctx context.Context, raw json.RawMessage) (string, bool) {
 	output, truncated := cleanOutput(stdout)
 	return toJSON(map[string]any{
 		"host":      args.Host,
-		"session":   args.Session,
+		"session":   instanceSession,
+		"window":    window,
 		"output":    output,
 		"truncated": truncated,
 	}), false
@@ -381,14 +388,12 @@ func toolKill(ctx context.Context, raw json.RawMessage) (string, bool) {
 	var args struct {
 		Host    string `json:"host"`
 		Session string `json:"session"`
+		Window  *int   `json:"window"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "invalid arguments: " + err.Error(), true
 	}
 	if err := validateHost(args.Host); err != nil {
-		return err.Error(), true
-	}
-	if err := validateSession(args.Session); err != nil {
 		return err.Error(), true
 	}
 
@@ -400,13 +405,51 @@ func toolKill(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return noTmuxMessage(args.Host), true
 	}
 
-	if _, stderr, code, err := runSSH(ctx, args.Host, killScript(args.Session)); err != nil {
+	// 显式给会话名是运维清理意图：删整个目标会话，忽略 window。
+	// 目标默认是本进程的实例会话；省略 window 时删整个会话（含全部后台任务）。
+	target := instanceSession
+	window := -1
+	if args.Session != "" {
+		if err := validateSession(args.Session); err != nil {
+			return err.Error(), true
+		}
+		target = args.Session
+	} else if args.Window != nil {
+		if *args.Window < 0 || *args.Window >= maxSlots {
+			return "window 必须在 0 到 " + strconv.Itoa(maxSlots-1) + " 之间", true
+		}
+		window = *args.Window
+	}
+
+	if _, stderr, code, err := runSSH(ctx, args.Host, killScript(target, window)); err != nil {
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
 	} else if code != 0 {
 		if code == 3 {
-			return fmt.Sprintf("会话 %s 不归本工具管理（缺少归属标记），拒绝删除。", args.Session), true
+			return "会话 " + target + " 不归本工具管理（缺少归属标记），拒绝删除。", true
 		}
 		return strings.TrimSpace(stderr), true
 	}
-	return toJSON(map[string]any{"host": args.Host, "session": args.Session, "killed": true}), false
+	if args.Session != "" {
+		return toJSON(map[string]any{"host": args.Host, "session": target, "killed": true}), false
+	}
+	if window < 0 {
+		// 删整会话：该主机全部槽位复位。
+		slotsFor(args.Host).sessionGone()
+		return toJSON(map[string]any{"host": args.Host, "session": target, "killed": true}), false
+	}
+	if target == instanceSession {
+		slotsFor(args.Host).dropWindow(window)
+	}
+	return toJSON(map[string]any{"host": args.Host, "session": target, "window": window, "killed": true}), false
+}
+
+// resolveWindow 把可选的 window 参数解析为目标窗口。默认最近一次 exec 的窗口。
+func resolveWindow(host string, p *int) (int, error) {
+	if p == nil {
+		return slotsFor(host).lastWindow()
+	}
+	if *p < 0 || *p >= maxSlots {
+		return 0, fmt.Errorf("window 必须在 0 到 %d 之间", maxSlots-1)
+	}
+	return *p, nil
 }

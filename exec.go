@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -39,15 +37,15 @@ var (
 	deadBannerPattern = regexp.MustCompile(`^Pane is dead \(`)
 )
 
-// sessionResult 是远端一次调用返回的解析结果。Kept 记录会话是否被留在目标机上。
+// sessionResult 是远端一次调用返回的解析结果。
 type sessionResult struct {
 	Mode      string
 	Session   string
+	Status    string
 	Dead      bool
 	ExitCode  string
 	Output    string
 	Truncated bool
-	Kept      bool
 }
 
 func validateHost(host string) error {
@@ -64,44 +62,14 @@ func validateSession(name string) error {
 	return nil
 }
 
-// newSessionName 生成带前缀的会话名，便于用户用 list-sessions 识别。
-func newSessionName() string {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return sessionPrefix + "00000000"
-	}
-	return sessionPrefix + hex.EncodeToString(b[:])
-}
-
-// runSSH 在目标机执行一段 shell 脚本。脚本内容由本包构造，不接受外部拼接。
+// runSSH 在目标机执行一段 shell 脚本。脚本经 stdin 交给远端 sh -s，
+// 不经过任何命令行解析：管道、引号、$、换行都按字面生效。
 func runSSH(ctx context.Context, host, script string) (stdout, stderr string, code int, err error) {
-	cmd := exec.CommandContext(ctx, "ssh",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=10",
-		"-T",
-		host, script,
-	)
-	var out, errOut strings.Builder
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-
-	runErr := cmd.Run()
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			return out.String(), errOut.String(), exitErr.ExitCode(), nil
-		}
-		if ctx.Err() != nil {
-			return out.String(), errOut.String(), -1, ctx.Err()
-		}
-		return out.String(), errOut.String(), -1, runErr
-	}
-	return out.String(), errOut.String(), 0, nil
+	return runSSHStdin(ctx, host, script)
 }
 
-// runSSHStdin 把命令作为脚本从标准输入交给远端的 sh -s 执行。
-// 命令内容不经过任何命令行解析，引号、$、换行、以 - 开头的文本都不需要处理。
-func runSSHStdin(ctx context.Context, host, command string) (stdout, stderr string, code int, err error) {
+// runSSHStdin 把脚本从标准输入交给远端的 sh -s 执行。
+func runSSHStdin(ctx context.Context, host, script string) (stdout, stderr string, code int, err error) {
 	cmd := exec.CommandContext(ctx, "ssh",
 		"-q",
 		"-o", "BatchMode=yes",
@@ -109,7 +77,7 @@ func runSSHStdin(ctx context.Context, host, command string) (stdout, stderr stri
 		"-T",
 		host, "sh -s",
 	)
-	cmd.Stdin = strings.NewReader(command)
+	cmd.Stdin = strings.NewReader(script)
 
 	var out, errOut strings.Builder
 	cmd.Stdout = &out
@@ -134,38 +102,44 @@ func DetectTmuxScript() string {
 	return "command -v tmux >/dev/null 2>&1 && echo yes || echo no\n"
 }
 
-// startScript 构造「探测归属 + 创建或复用会话 + 设 remain-on-exit + 标记归属 + 用 base64 命令替换 pane」的脚本。
+// startScript 构造「探测归属 + 创建或复用窗口 + 设 remain-on-exit + 标记归属 + 用 base64 命令替换 pane」的脚本。
 // 命令内容经 base64 传输，同时穿过 SSH 与 tmux 两层 shell 而不需要转义。
 // remain-on-exit 只设在本会话窗口上，归属标记只设在本会话上，都不碰目标机的全局配置。
-// 会话已存在但缺少归属标记时，返回状态 3 拒绝复用，不抢他人会话。
-// keep 为 false 时，已结束的会话在脚本末尾就地删除，不产生残留；
-// 仍在运行的会话一律保留，供 read/kill 跟进。
-// 复用已有会话时 respawn-pane -k 会中止上一条命令，语义为「中止旧的、执行新的」。
-func startScript(session, command string, timeoutSeconds int, keep bool) string {
+// reclaim 为 true 表示窗口里可能有上一条命令仍在跑（orphan），复用即声明放弃它。
+// 窗口可能被人工 kill-window 删掉（索引出现空洞），此时重建并重新设选项。
+// 窗口与命令的生命周期由 Go 侧槽位状态管理：已结束窗口的删除由 kill 显式完成或复用时清空。
+func startScript(session string, window int, command string, timeoutSeconds int) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
 	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
 	if ticks < 1 {
 		ticks = 1
 	}
+	target := fmt.Sprintf("%s:%d", session, window)
 
 	var b strings.Builder
 	// 归属探测：1=本工具的会话可复用，0=存在但不属于本工具，空=不存在需新建。
 	// 会话名不含空白与竖线，字段拆分安全。不用 tmux -t 探测，避开前缀误命中。
 	// 用户选项在 tmux 格式串里必须写成 #{@rmc}，不带花括号是字面文本。
-	// 探测到 0 先重试一次：并发创建时，标记可能还没打上，立即下结论会误伤自家会话；
-	// 用户自建会话永远无标记，重试后仍是 0。
 	probe := "tmux list-sessions -F '#S|#{" + managedOption + "}' 2>/dev/null | awk -F\"|\" -v n='" + session + "' '$1==n{print $2+0; exit}'"
-	b.WriteString("probe_owner() { " + probe + "; }\n")
-	b.WriteString("info=$(probe_owner)\n")
-	b.WriteString("if [ \"$info\" = \"0\" ]; then sleep 0.5; info=$(probe_owner); fi\n")
+	b.WriteString("info=$(" + probe + ")\n")
 	b.WriteString("if [ \"$info\" = \"0\" ]; then echo \"" + statusMarker + " 3 -\"; exit 0; fi\n")
-	b.WriteString("if [ -z \"$info\" ]; then tmux new-session -d -s '" + session + "' || exit 1; fi\n")
-	b.WriteString("tmux set-window-option -t '" + session + ":0' remain-on-exit on\n")
+	b.WriteString("if [ -z \"$info\" ]; then tmux new-session -d -s '" + session + "' -n init || true; fi\n")
+	// 窗口可能被人工删掉（索引出现空洞），缺失则重建；两种情况都要重新设 remain-on-exit。
+	b.WriteString("if ! tmux list-windows -t '" + session + "' -F '#I' 2>/dev/null | grep -qx '" + strconv.Itoa(window) + "'; then\n")
+	// 基建失败（如会话刚被并发 kill 删除）统一走 status 2，让 Go 侧复位槽位。
+	b.WriteString("  tmux new-window -d -t '" + target + "' -n task || { echo '" + statusMarker + " 2 -'; exit 0; }\n")
+	b.WriteString("fi\n")
+	b.WriteString("tmux set-window-option -t '" + target + "' remain-on-exit on\n")
 	b.WriteString("tmux set-option -t '" + session + "' " + managedOption + " 1\n")
-	b.WriteString("tmux respawn-pane -k -t '" + session + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
+	// respawn 偶发失败（pane 尚未就绪或已被回收）时重建窗口兜底，new-window 返回的 pane 必然存在。
+	b.WriteString("tmux respawn-pane -k -t '" + target + "' -- sh -c 'echo " + encoded + "|base64 -d|sh' || {\n")
+	b.WriteString("  tmux new-window -d -t '" + target + "' -n task || { echo '" + statusMarker + " 2 -'; exit 0; }\n")
+	b.WriteString("  tmux set-window-option -t '" + target + "' remain-on-exit on\n")
+	b.WriteString("  tmux respawn-pane -k -t '" + target + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
+	b.WriteString("}\n")
 	b.WriteString("n=0\ndead=0\n")
 	b.WriteString("while : ; do\n")
-	b.WriteString("  st=$(tmux display -p -t '" + session + "' '#{pane_dead} #{pane_dead_status}' 2>/dev/null) || { echo \"" + statusMarker + " 2 -\"; break; }\n")
+	b.WriteString("  st=$(tmux display -p -t '" + target + "' '#{pane_dead} #{pane_dead_status}' 2>/dev/null) || { echo \"" + statusMarker + " 2 -\"; break; }\n")
 	b.WriteString("  set -- $st\n")
 	b.WriteString("  if [ \"${1:-}\" = \"1\" ]; then echo \"" + statusMarker + " 1 ${2:--}\"; dead=1; break; fi\n")
 	b.WriteString("  n=$((n+1))\n")
@@ -173,16 +147,15 @@ func startScript(session, command string, timeoutSeconds int, keep bool) string 
 	b.WriteString("  sleep " + pollInterval + "\n")
 	b.WriteString("done\n")
 	b.WriteString("echo \"" + outputMarker + "\"\n")
-	b.WriteString("tmux capture-pane -p -S - -t '" + session + "' 2>/dev/null\n")
-	if !keep {
-		b.WriteString("if [ \"$dead\" = \"1\" ]; then tmux kill-session -t '" + session + "' 2>/dev/null; fi\n")
-	}
+	b.WriteString("tmux capture-pane -p -S - -t '" + target + "' 2>/dev/null\n")
+	// 结论全部由状态行携带，最后一条命令的退出码不得泄漏为脚本退出码。
+	b.WriteString("exit 0\n")
 	return b.String()
 }
 
-// parseStartResult 解析 startScript 的输出。keep=false 时，已结束的会话已被远端删除。
+// parseStartResult 解析 startScript 的输出。
 // 状态 3 表示目标会话存在但不归本工具管理，拒绝复用。
-func parseStartResult(session, raw string, keep bool) (sessionResult, error) {
+func parseStartResult(session, raw string) (sessionResult, error) {
 	res := sessionResult{Mode: modeTmux, Session: session}
 	statusLine := ""
 	afterOutput := false
@@ -210,6 +183,7 @@ func parseStartResult(session, raw string, keep bool) (sessionResult, error) {
 	if len(fields) < 1 {
 		return res, fmt.Errorf("session %s: malformed status %q", session, statusLine)
 	}
+	res.Status = fields[0]
 	if fields[0] == "3" {
 		return res, fmt.Errorf("session %s: 已存在但缺少本工具的归属标记，疑似用户自建会话，拒绝复用或中止", session)
 	}
@@ -217,8 +191,6 @@ func parseStartResult(session, raw string, keep bool) (sessionResult, error) {
 	if len(fields) > 1 {
 		res.ExitCode = fields[1]
 	}
-	// 与 startScript 的清理约定一致：keep=false 且已结束时，会话已被远端删除。
-	res.Kept = keep || !res.Dead
 	res.Output, res.Truncated = cleanOutput(strings.Join(body, "\n"))
 	return res, nil
 }
@@ -281,23 +253,29 @@ func parseSessionList(raw string) []sessionInfo {
 	return out
 }
 
-// readScript 读取会话最近的若干行（含历史）。
-func readScript(session string, lines int) string {
+// readScript 读取窗口最近的若干行（含历史）。窗口缺失时返回可识别的空结果。
+func readScript(session string, window int, lines int) string {
 	if lines <= 0 {
 		lines = 200
 	}
-	return "tmux capture-pane -p -S -" + strconv.Itoa(lines) + " -t '" + session + "' 2>/dev/null || true\n"
+	target := fmt.Sprintf("%s:%d", session, window)
+	return "tmux list-windows -t '" + session + "' -F '#I' 2>/dev/null | grep -qx '" + strconv.Itoa(window) + "' || { echo \"window \"" + strconv.Itoa(window) + "\" 不存在，可能已被复用清空或人工删除\"; exit 0; }\n" +
+		"tmux capture-pane -p -S -" + strconv.Itoa(lines) + " -t '" + target + "' 2>/dev/null || true\n"
 }
 
-// killScript 只删除带归属标记的会话，保护用户自建会话。
-// 状态码 3 表示目标不属于本工具。同样带一次重试，避免并发创建窗口内的误拒。
-func killScript(session string) string {
+// killScript 删除本工具的会话或单个窗口，保护用户自建会话。
+// 状态码 3 表示目标不属于本工具。
+func killScript(session string, window int) string {
 	var b strings.Builder
 	probe := "tmux list-sessions -F '#S|#{" + managedOption + "}' 2>/dev/null | awk -F\"|\" -v n='" + session + "' '$1==n{print $2+0; exit}'"
-	b.WriteString("probe_owner() { " + probe + "; }\n")
-	b.WriteString("info=$(probe_owner)\n")
-	b.WriteString("if [ \"$info\" = \"0\" ]; then sleep 0.5; info=$(probe_owner); fi\n")
-	b.WriteString("if [ \"$info\" != \"1\" ]; then echo \"session " + session + " 不归本工具管理，拒绝删除\" >&2; exit 3; fi\n")
-	b.WriteString("tmux kill-session -t '" + session + "' 2>/dev/null || true\n")
+	b.WriteString("info=$(" + probe + ")\n")
+	// 只拒绝「存在但无标记」；会话不存在说明已干净（如与本进程首个 exec 并发时），幂等成功。
+	b.WriteString("if [ \"$info\" = \"0\" ]; then echo \"会话 " + session + " 不归本工具管理（缺少归属标记），拒绝删除。\" >&2; exit 3; fi\n")
+	b.WriteString("if [ -z \"$info\" ]; then exit 0; fi\n")
+	if window < 0 {
+		b.WriteString("tmux kill-session -t '" + session + "' 2>/dev/null || true\n")
+	} else {
+		b.WriteString("tmux kill-window -t '" + session + ":" + strconv.Itoa(window) + "' 2>/dev/null || true\n")
+	}
 	return b.String()
 }
