@@ -55,7 +55,7 @@ func TestNewSessionName(t *testing.T) {
 func TestStartScriptEmbeddsBase64Only(t *testing.T) {
 	// 命令里的 shell 元字符不能直接出现在脚本里，只能以 base64 形式出现。
 	dangerous := `echo "a b" ; rm -rf /tmp/x && echo $HOME 'quote'`
-	script := startScript("ret-test", dangerous, 10)
+	script := startScript("ret-test", dangerous, 10, true)
 
 	if strings.Contains(script, "rm -rf") {
 		t.Fatal("raw command leaked into script")
@@ -76,7 +76,7 @@ func TestStartScriptEmbeddsBase64Only(t *testing.T) {
 
 func TestStartScriptKeepsHostGlobals(t *testing.T) {
 	// remain-on-exit 与归属标记只能落在本工具自己的会话上，不能改目标机的全局配置。
-	script := startScript("mine", "true", 10)
+	script := startScript("mine", "true", 10, true)
 	if strings.Contains(script, "set-option -g") {
 		t.Fatal("script must not touch global tmux options")
 	}
@@ -98,10 +98,24 @@ func TestStartScriptTimeoutTicks(t *testing.T) {
 		-5:  "-ge 1",
 	}
 	for seconds, want := range cases {
-		script := startScript("ret-x", "true", seconds)
+		script := startScript("ret-x", "true", seconds, false)
 		if !strings.Contains(script, want) {
 			t.Errorf("timeout %d: want %q in script", seconds, want)
 		}
+	}
+}
+
+func TestStartScriptAutoCleanup(t *testing.T) {
+	// keep=false：已结束的会话由远端脚本就地删除，且必须以防务方式仅针对已结束分支执行。
+	script := startScript("ret-x", "true", 10, false)
+	if !strings.Contains(script, `if [ "$dead" = "1" ]; then tmux kill-session -t 'ret-x'`) {
+		t.Error("keep=false script must delete finished session on the remote side")
+	}
+
+	// keep=true：脚本不应包含任何删除逻辑。
+	kept := startScript("ret-x", "true", 10, true)
+	if strings.Contains(kept, "kill-session") {
+		t.Error("keep=true script must not kill the session")
 	}
 }
 
@@ -114,7 +128,7 @@ func TestParseStartResult(t *testing.T) {
 		"line two",
 	}, "\n")
 
-	res, err := parseStartResult("ret-a", raw)
+	res, err := parseStartResult("ret-a", raw, true)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -127,11 +141,23 @@ func TestParseStartResult(t *testing.T) {
 	if res.Output != "line one\nline two" {
 		t.Errorf("output = %q", res.Output)
 	}
+	if !res.Kept {
+		t.Error("keep=true must keep the session")
+	}
+
+	// keep=false 且已结束：会话已被远端删除，Kept 应为 false。
+	res, err = parseStartResult("ret-a", raw, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if res.Kept {
+		t.Error("keep=false with dead session must not be kept")
+	}
 }
 
 func TestParseStartResultStillRunning(t *testing.T) {
 	raw := statusMarker + " 0 -\n" + outputMarker + "\npartial"
-	res, err := parseStartResult("ret-b", raw)
+	res, err := parseStartResult("ret-b", raw, false)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -141,10 +167,14 @@ func TestParseStartResultStillRunning(t *testing.T) {
 	if res.Output != "partial" {
 		t.Errorf("output = %q", res.Output)
 	}
+	// 仍在运行的会话必须保留，不管 keep 是什么。
+	if !res.Kept {
+		t.Error("running session must always be kept")
+	}
 }
 
 func TestParseStartResultMissingStatus(t *testing.T) {
-	if _, err := parseStartResult("ret-c", "garbage only"); err == nil {
+	if _, err := parseStartResult("ret-c", "garbage only", true); err == nil {
 		t.Fatal("want error when status marker is absent")
 	}
 }

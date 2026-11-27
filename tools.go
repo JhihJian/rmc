@@ -24,7 +24,7 @@ func toolDefinitions() []map[string]any {
 			"name": "exec",
 			"description": "在目标设备的 tmux 会话中执行一条命令，阻塞至结束或超时，返回退出码与终端输出。" +
 				"命令通过 base64 传输，可安全携带引号、$ 和换行。" +
-				"会话默认保留，用户可用 `tmux attach -r -t <session>` 旁观或回看。",
+				"已结束的会话默认立即删除；命令仍在运行或 keep=true 时会话保留，可用 `tmux attach -r -t <session>` 旁观或回看。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -47,8 +47,8 @@ func toolDefinitions() []map[string]any {
 					},
 					"keep": map[string]any{
 						"type":        "boolean",
-						"description": "结束后是否保留会话供观测，默认 true",
-						"default":     true,
+						"description": "结束后是否保留会话供观测，默认 false，即结束即清理。仍运行的命令不受影响，会话一律保留",
+						"default":     false,
 					},
 				},
 				"required": []string{"host", "command"},
@@ -172,7 +172,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		}
 	}
 
-	keep := true
+	keep := false
 	if args.Keep != nil {
 		keep = *args.Keep
 	}
@@ -192,7 +192,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return directExec(directCtx, args)
 	}
 
-	stdout, stderr, code, err := runSSH(callCtx, args.Host, startScript(session, args.Command, args.TimeoutSeconds))
+	stdout, stderr, code, err := runSSH(callCtx, args.Host, startScript(session, args.Command, args.TimeoutSeconds, keep))
 	if err != nil {
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
 	}
@@ -204,7 +204,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return fmt.Sprintf("remote script exited %d: %s", code, msg), true
 	}
 
-	res, err := parseStartResult(session, stdout)
+	res, err := parseStartResult(session, stdout, keep)
 	if err != nil {
 		return err.Error(), true
 	}
@@ -213,7 +213,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		Mode:      res.Mode,
 		Session:   res.Session,
 		TimedOut:  !res.Dead,
-		Kept:      keep,
+		Kept:      res.Kept,
 		Output:    res.Output,
 		Truncated: res.Truncated,
 	}
@@ -221,14 +221,11 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		if n, convErr := strconv.Atoi(res.ExitCode); convErr == nil {
 			reply.ExitCode = &n
 		}
-	} else {
-		reply.Note = "命令仍在运行，输出为当前快照。可继续用 read 查看，或用 kill 中止。"
-	}
-
-	if !keep {
-		if _, _, _, killErr := runSSH(ctx, args.Host, killScript(session)); killErr != nil {
-			reply.Note = strings.TrimSpace(reply.Note + " 清理会话失败: " + killErr.Error())
+		if !res.Kept {
+			reply.Note = "命令已结束，会话已清理。"
 		}
+	} else {
+		reply.Note = "命令仍在运行，会话已保留，输出为当前快照。可继续用 read 查看，或用 kill 中止。"
 	}
 	return toJSON(reply), false
 }

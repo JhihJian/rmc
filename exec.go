@@ -39,7 +39,7 @@ var (
 	deadBannerPattern = regexp.MustCompile(`^Pane is dead \(`)
 )
 
-// sessionResult 是远端一次调用返回的解析结果。
+// sessionResult 是远端一次调用返回的解析结果。Kept 记录会话是否被留在目标机上。
 type sessionResult struct {
 	Mode      string
 	Session   string
@@ -47,6 +47,7 @@ type sessionResult struct {
 	ExitCode  string
 	Output    string
 	Truncated bool
+	Kept      bool
 }
 
 func validateHost(host string) error {
@@ -136,7 +137,9 @@ func DetectTmuxScript() string {
 // startScript 构造「创建会话 + 设 remain-on-exit + 标记归属 + 用 base64 命令替换 pane」的脚本。
 // 命令内容经 base64 传输，同时穿过 SSH 与 tmux 两层 shell 而不需要转义。
 // remain-on-exit 只设在本会话窗口上，归属标记只设在本会话上，都不碰目标机的全局配置。
-func startScript(session, command string, timeoutSeconds int) string {
+// keep 为 false 时，已结束的会话在脚本末尾就地删除，不产生残留；
+// 仍在运行的会话一律保留，供 read/kill 跟进。
+func startScript(session, command string, timeoutSeconds int, keep bool) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
 	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
 	if ticks < 1 {
@@ -148,22 +151,25 @@ func startScript(session, command string, timeoutSeconds int) string {
 	b.WriteString("tmux set-window-option -t '" + session + ":0' remain-on-exit on\n")
 	b.WriteString("tmux set-option -t '" + session + "' " + managedOption + " 1\n")
 	b.WriteString("tmux respawn-pane -k -t '" + session + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
-	b.WriteString("n=0\n")
+	b.WriteString("n=0\ndead=0\n")
 	b.WriteString("while : ; do\n")
 	b.WriteString("  st=$(tmux display -p -t '" + session + "' '#{pane_dead} #{pane_dead_status}' 2>/dev/null) || { echo \"" + statusMarker + " 2 -\"; break; }\n")
 	b.WriteString("  set -- $st\n")
-	b.WriteString("  if [ \"${1:-}\" = \"1\" ]; then echo \"" + statusMarker + " 1 ${2:--}\"; break; fi\n")
+	b.WriteString("  if [ \"${1:-}\" = \"1\" ]; then echo \"" + statusMarker + " 1 ${2:--}\"; dead=1; break; fi\n")
 	b.WriteString("  n=$((n+1))\n")
 	b.WriteString("  if [ \"$n\" -ge " + strconv.Itoa(ticks) + " ]; then echo \"" + statusMarker + " 0 -\"; break; fi\n")
 	b.WriteString("  sleep " + pollInterval + "\n")
 	b.WriteString("done\n")
 	b.WriteString("echo \"" + outputMarker + "\"\n")
 	b.WriteString("tmux capture-pane -p -S - -t '" + session + "' 2>/dev/null\n")
+	if !keep {
+		b.WriteString("if [ \"$dead\" = \"1\" ]; then tmux kill-session -t '" + session + "' 2>/dev/null; fi\n")
+	}
 	return b.String()
 }
 
-// parseStartResult 解析 startScript 的输出。
-func parseStartResult(session, raw string) (sessionResult, error) {
+// parseStartResult 解析 startScript 的输出。keep=false 时，已结束的会话已被远端删除。
+func parseStartResult(session, raw string, keep bool) (sessionResult, error) {
 	res := sessionResult{Mode: modeTmux, Session: session}
 	statusLine := ""
 	afterOutput := false
@@ -195,6 +201,8 @@ func parseStartResult(session, raw string) (sessionResult, error) {
 	if len(fields) > 1 {
 		res.ExitCode = fields[1]
 	}
+	// 与 startScript 的清理约定一致：keep=false 且已结束时，会话已被远端删除。
+	res.Kept = keep || !res.Dead
 	res.Output, res.Truncated = cleanOutput(strings.Join(body, "\n"))
 	return res, nil
 }
