@@ -48,10 +48,11 @@ func TestInstanceSessionStable(t *testing.T) {
 	}
 }
 
-func TestStartScriptEmbeddsBase64Only(t *testing.T) {
-	// 命令里的 shell 元字符不能直接出现在脚本里，只能以 base64 形式出现。
+func TestExecScriptEmbeddsBase64Only(t *testing.T) {
+	// 命令里的 shell 元字符不能直接出现在脚本里，只能以 base64 形式出现；
+	// 解码后经 send-keys 键入持久 shell，窗口里呈现明文。
 	dangerous := `echo "a b" ; rm -rf /tmp/x && echo $HOME 'quote'`
-	script := startScript("ret-test", 0, dangerous, 10)
+	script := execScript("ret-test", 0, dangerous, 10)
 
 	if strings.Contains(script, "rm -rf") {
 		t.Fatal("raw command leaked into script")
@@ -59,20 +60,23 @@ func TestStartScriptEmbeddsBase64Only(t *testing.T) {
 	if strings.Contains(script, "$HOME") {
 		t.Fatal("raw variable leaked into script")
 	}
-	if !strings.Contains(script, "base64 -d|sh") {
-		t.Fatal("script must decode base64 before executing")
+	if !strings.Contains(script, "base64 -d)") {
+		t.Fatal("script must decode base64 before typing")
 	}
-	if !strings.Contains(script, "ret-test") {
-		t.Fatal("session name missing")
+	if !strings.Contains(script, "send-keys") {
+		t.Fatal("script must type the command into the persistent shell")
 	}
-	if !strings.Contains(script, "#{pane_dead} #{pane_dead_status}") {
-		t.Fatal("status query missing")
+	if !strings.Contains(script, "#{pane_dead} #{pane_current_command}") {
+		t.Fatal("readiness probe missing")
+	}
+	if !strings.Contains(script, `-S "$hs"`) {
+		t.Fatal("wait must slice the pane buffer from the recorded baseline")
 	}
 }
 
-func TestStartScriptKeepsHostGlobals(t *testing.T) {
+func TestExecScriptKeepsHostGlobals(t *testing.T) {
 	// remain-on-exit 与归属标记只能落在本工具自己的会话上，不能改目标机的全局配置。
-	script := startScript("mine", 2, "true", 10)
+	script := execScript("mine", 2, "true", 10)
 	if strings.Contains(script, "set-option -g") {
 		t.Fatal("script must not touch global tmux options")
 	}
@@ -86,37 +90,37 @@ func TestStartScriptKeepsHostGlobals(t *testing.T) {
 	}
 }
 
-func TestStartScriptTimeoutTicks(t *testing.T) {
+func TestExecScriptTimeoutTicks(t *testing.T) {
 	cases := map[int]string{
-		1:   "-ge 5",
-		120: "-ge 600",
-		0:   "-ge 1",
-		-5:  "-ge 1",
+		1:   "ticks=5",
+		120: "ticks=600",
+		0:   "ticks=1",
+		-5:  "ticks=1",
 	}
 	for seconds, want := range cases {
-		script := startScript("ret-x", 1, "true", seconds)
+		script := execScript("ret-x", 1, "true", seconds)
 		if !strings.Contains(script, want) {
 			t.Errorf("timeout %d: want %q in script", seconds, want)
 		}
 	}
 }
 
-func TestStartScriptWindowLifecycle(t *testing.T) {
-	// 窗口生命周期由槽位状态管理：脚本不再包含清理逻辑，删除只发生在 kill 与复用清空。
-	script := startScript("ret-x", 3, "true", 10)
+func TestExecScriptWindowLifecycle(t *testing.T) {
+	// 窗口跑持久 bash；脚本不删除窗口，生命周期仍由槽位状态与 kill 管理。
+	script := execScript("ret-x", 3, "true", 10)
 	if strings.Contains(script, "kill-window") || strings.Contains(script, "kill-session") {
-		t.Error("start script must not delete windows; lifecycle is owned by slot states")
+		t.Error("exec script must not delete windows; lifecycle is owned by slot states")
 	}
 	if !strings.Contains(script, "list-windows -t 'ret-x' -F '#I'") {
 		t.Error("script must rebuild missing windows")
 	}
-	if !strings.Contains(script, "new-window -d -t 'ret-x:3'") {
-		t.Error("script must create window via session:index target")
+	if !strings.Contains(script, "new-window -d -t 'ret-x:3' -n task 'bash -i'") {
+		t.Error("script must create the persistent-shell window via session:index target")
 	}
 }
 
-func TestStartScriptReuseAndGuard(t *testing.T) {
-	script := startScript("work", 0, "true", 10)
+func TestExecScriptReuseAndGuard(t *testing.T) {
+	script := execScript("work", 0, "true", 10)
 
 	// 复用探测必须用 list-sessions + 精确名比对，不能用 -t 探测，避开前缀误命中。
 	if !strings.Contains(script, "list-sessions -F '#S|#{"+managedOption+"}'") {
@@ -127,8 +131,64 @@ func TestStartScriptReuseAndGuard(t *testing.T) {
 	}
 
 	// 已存在但无归属标记：拒绝复用，不得对会话执行任何写操作。
-	if !strings.Contains(script, `then echo "`+statusMarker+` 3`) {
+	if !strings.Contains(script, "emit 3 -") {
 		t.Fatal("script must reject foreign sessions with status 3")
+	}
+	// 就绪流程必须先 Ctrl+C，让 orphan 命令在复位前被中止。
+	if !strings.Contains(script, "send-keys -t 'work:0' C-c") {
+		t.Error("readiness flow must interrupt leftovers with Ctrl+C")
+	}
+}
+
+func TestExtractPaneResult(t *testing.T) {
+	pane := strings.Join([]string{
+		"old line A",
+		"old line B",
+		"ret> echo " + beginMarker, // 键入回显带提示符前缀，不参与锚定
+		beginMarker,                // echo 的输出行才是锚点
+		"ret> echo hello world",
+		"hello world",
+		"ret> echo " + doneMarker + " $?",
+		doneMarker + " 0",
+		"ret> ",
+	}, "\n")
+	got, found := extractPaneResult(pane)
+	if !found {
+		t.Fatal("sentinel pair must be found")
+	}
+	want := strings.Join([]string{
+		"ret> echo hello world",
+		"hello world",
+		"ret> echo " + doneMarker + " $?",
+	}, "\n")
+	if got != want {
+		t.Errorf("extract = %q, want %q", got, want)
+	}
+}
+
+func TestExtractPaneResultFallback(t *testing.T) {
+	// 找不到完整哨兵对时原样返回，调用方兜底。
+	got, found := extractPaneResult("just some lines\nwithout markers")
+	if found {
+		t.Error("found must be false without sentinels")
+	}
+	if got != "just some lines\nwithout markers" {
+		t.Errorf("fallback = %q", got)
+	}
+}
+
+func TestDoneLinePattern(t *testing.T) {
+	if !doneLinePattern.MatchString(doneMarker + " 0") {
+		t.Error("done line must match")
+	}
+	if !doneLinePattern.MatchString(doneMarker + " 130") {
+		t.Error("signal exit code must match")
+	}
+	// 键入回显带提示符或未展开的 $?，不能命中。
+	for _, bad := range []string{"ret> echo " + doneMarker + " $?", "echo " + doneMarker + " $?", doneMarker + " $?"} {
+		if doneLinePattern.MatchString(bad) {
+			t.Errorf("echo line must not match: %q", bad)
+		}
 	}
 }
 

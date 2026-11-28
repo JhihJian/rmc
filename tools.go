@@ -161,7 +161,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 
 	session := instanceSession
 	slots := slotsFor(args.Host)
-	// reclaim=true 表示窗口可能有 orphan 旧命令在跑，复用即声明中止它（respawn-pane -k）。
+	// 持久 shell 模型下复用即由窗口内的 Ctrl+C 就绪流程中止旧命令。
 	window, _ := slots.acquire()
 	if window < 0 {
 		return "并发已满（上限 " + strconv.Itoa(maxSlots) + "）。" + slots.busyReport() +
@@ -183,7 +183,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return directExec(directCtx, args)
 	}
 
-	stdout, stderr, code, err := runSSH(callCtx, args.Host, startScript(session, window, args.Command, args.TimeoutSeconds))
+	stdout, stderr, code, err := runSSH(callCtx, args.Host, execScript(session, window, args.Command, args.TimeoutSeconds))
 	if err != nil {
 		slots.release(window, slotOrphan)
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
@@ -210,6 +210,12 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		reply := execReply{Mode: resp.Mode, Session: resp.Session}
 		return toJSON(reply), false
 	}
+	if resp.Status == "4" {
+		// 窗口未就绪（前台不是 bash 且无法复位）：只复位当前槽位。
+		slots.release(window, slotFree)
+		reply := execReply{Mode: resp.Mode, Session: resp.Session, Window: &window}
+		return toJSON(reply), false
+	}
 	switch resp.Status {
 	case "1":
 		// 命令已结束，窗口回收为空闲。
@@ -225,7 +231,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		Session:   resp.Session,
 		Window:    &w,
 		TimedOut:  !resp.Dead,
-		Output:    resp.Output,
+		Output:    paneResultText(resp.Output),
 		Truncated: resp.Truncated,
 	}
 	if resp.Dead {

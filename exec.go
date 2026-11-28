@@ -28,6 +28,19 @@ const (
 	// 轮询间隔与上限。远端等待，避免每条命令多次 SSH 往返。
 	pollInterval = "0.2"
 	maxOutput    = 96 * 1024
+
+	// beginMarker/doneMarker 是键入窗口的完成哨兵。命令体前后各键入一行
+	// echo 哨兵，远端轮询在本次新增缓冲里锚定 done 行判定结束并取回退出码。
+	// 哨兵行有行首锚定加数字后缀，键入回显（带提示符前缀、$? 未展开）不会误匹配。
+	beginMarker = "__RET_BEGIN__"
+	doneMarker  = "__RET_DONE__"
+
+	// idleTicks 是 Ctrl+C 后等待窗口回到提示符的宽限轮数，超时转硬复位。
+	idleTicks = 5
+	// readyTicks 是窗口就绪等待的总轮数上限（含 bash 启动）。
+	readyTicks = 15
+	// historyLimit 是本工具窗口的回滚行数，保证长输出可回看、可截取。
+	historyLimit = "5000"
 )
 
 var (
@@ -35,6 +48,8 @@ var (
 	sessionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 	// 旧版 tmux 在 remain-on-exit 时插入的提示行，不属于命令输出。
 	deadBannerPattern = regexp.MustCompile(`^Pane is dead \(`)
+	// 完成哨兵行：行首锚定 + 数字退出码。键入回显带提示符前缀且 $? 未展开，不会命中。
+	doneLinePattern = regexp.MustCompile(`^__RET_DONE__ ([0-9]{1,3})$`)
 )
 
 // sessionResult 是远端一次调用返回的解析结果。
@@ -102,13 +117,13 @@ func DetectTmuxScript() string {
 	return "command -v tmux >/dev/null 2>&1 && echo yes || echo no\n"
 }
 
-// startScript 构造「探测归属 + 创建或复用窗口 + 设 remain-on-exit + 标记归属 + 用 base64 命令替换 pane」的脚本。
-// 命令内容经 base64 传输，同时穿过 SSH 与 tmux 两层 shell 而不需要转义。
-// remain-on-exit 只设在本会话窗口上，归属标记只设在本会话上，都不碰目标机的全局配置。
-// reclaim 为 true 表示窗口里可能有上一条命令仍在跑（orphan），复用即声明放弃它。
-// 窗口可能被人工 kill-window 删掉（索引出现空洞），此时重建并重新设选项。
-// 窗口与命令的生命周期由 Go 侧槽位状态管理：已结束窗口的删除由 kill 显式完成或复用时清空。
-func startScript(session string, window int, command string, timeoutSeconds int) string {
+// execScript 构造一次完整执行：确认归属与持久 shell 窗口、把命令逐行键入、
+// 远端轮询完成哨兵、返回本条命令的窗口缓冲切片。
+//
+// 执行模型：窗口跑持久交互 bash，命令经 base64 传输后由 tmux send-keys 逐行键入，
+// 窗口里呈现明文命令与真实回显，输出在缓冲里追加，历史不丢。
+// 状态码：1=完成（含退出码），0=超时仍在跑，2=tmux 基建错误，3=会话不归本工具，4=窗口忙。
+func execScript(session string, window int, command string, timeoutSeconds int) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
 	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
 	if ticks < 1 {
@@ -117,43 +132,83 @@ func startScript(session string, window int, command string, timeoutSeconds int)
 	target := fmt.Sprintf("%s:%d", session, window)
 
 	var b strings.Builder
+	// 状态输出统一走 emit，保证解析端只见一条状态行。
+	b.WriteString("emit() { echo '" + statusMarker + " '\"$1 $2\"; }\n")
+
 	// 归属探测：1=本工具的会话可复用，0=存在但不属于本工具，空=不存在需新建。
 	// 会话名不含空白与竖线，字段拆分安全。不用 tmux -t 探测，避开前缀误命中。
 	// 用户选项在 tmux 格式串里必须写成 #{@rmc}，不带花括号是字面文本。
 	probe := "tmux list-sessions -F '#S|#{" + managedOption + "}' 2>/dev/null | awk -F\"|\" -v n='" + session + "' '$1==n{print $2+0; exit}'"
 	b.WriteString("info=$(" + probe + ")\n")
-	b.WriteString("if [ \"$info\" = \"0\" ]; then echo \"" + statusMarker + " 3 -\"; exit 0; fi\n")
+	b.WriteString("if [ \"$info\" = \"0\" ]; then emit 3 -; exit 0; fi\n")
 	b.WriteString("if [ -z \"$info\" ]; then tmux new-session -d -s '" + session + "' -n init || true; fi\n")
-	// 窗口可能被人工删掉（索引出现空洞），缺失则重建；两种情况都要重新设 remain-on-exit。
+	// 窗口可能被人工删掉（索引出现空洞），缺失则重建；两种情况都要重新设选项。
 	b.WriteString("if ! tmux list-windows -t '" + session + "' -F '#I' 2>/dev/null | grep -qx '" + strconv.Itoa(window) + "'; then\n")
 	// 基建失败（如会话刚被并发 kill 删除）统一走 status 2，让 Go 侧复位槽位。
-	b.WriteString("  tmux new-window -d -t '" + target + "' -n task || { echo '" + statusMarker + " 2 -'; exit 0; }\n")
+	b.WriteString("  tmux new-window -d -t '" + target + "' -n task 'bash -i' || { emit 2 -; exit 0; }\n")
 	b.WriteString("fi\n")
+	// remain-on-exit、history-limit 只设在本会话窗口上，归属标记只设在本会话上，不碰目标机全局配置。
 	b.WriteString("tmux set-window-option -t '" + target + "' remain-on-exit on\n")
+	b.WriteString("tmux set-window-option -t '" + target + "' history-limit " + historyLimit + "\n")
 	b.WriteString("tmux set-option -t '" + session + "' " + managedOption + " 1\n")
-	// respawn 偶发失败（pane 尚未就绪或已被回收）时重建窗口兜底，new-window 返回的 pane 必然存在。
-	b.WriteString("tmux respawn-pane -k -t '" + target + "' -- sh -c 'echo " + encoded + "|base64 -d|sh' || {\n")
-	b.WriteString("  tmux new-window -d -t '" + target + "' -n task || { echo '" + statusMarker + " 2 -'; exit 0; }\n")
-	b.WriteString("  tmux set-window-option -t '" + target + "' remain-on-exit on\n")
-	b.WriteString("  tmux respawn-pane -k -t '" + target + "' -- sh -c 'echo " + encoded + "|base64 -d|sh'\n")
-	b.WriteString("}\n")
-	b.WriteString("n=0\ndead=0\n")
+
+	// 窗口就绪：pane 死亡（人为 exit）或前台不是 bash（含旧版遗留的一次性脚本、
+	// 用户登录 shell）时先发 Ctrl+C，给 1 秒宽限，仍未回到提示符则硬复位为持久 bash。
+	b.WriteString("tmux send-keys -t '" + target + "' C-c\n")
+	b.WriteString("n=0\nrespawned=0\n")
 	b.WriteString("while : ; do\n")
-	b.WriteString("  st=$(tmux display -p -t '" + target + "' '#{pane_dead} #{pane_dead_status}' 2>/dev/null) || { echo \"" + statusMarker + " 2 -\"; break; }\n")
+	b.WriteString("  st=$(tmux display -p -t '" + target + "' '#{pane_dead} #{pane_current_command}' 2>/dev/null) || { emit 2 -; break; }\n")
 	b.WriteString("  set -- $st\n")
-	b.WriteString("  if [ \"${1:-}\" = \"1\" ]; then echo \"" + statusMarker + " 1 ${2:--}\"; dead=1; break; fi\n")
+	b.WriteString("  if [ \"${1:-}\" = \"1\" ] || { [ \"${2:-}\" != \"bash\" ] && [ \"$n\" -ge " + strconv.Itoa(idleTicks) + " ] && [ \"$respawned\" = \"0\" ]; }; then\n")
+	b.WriteString("    tmux respawn-pane -k -t '" + target + "' 'bash -i' && respawned=1\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  if [ \"${2:-}\" = \"bash\" ]; then break; fi\n")
 	b.WriteString("  n=$((n+1))\n")
-	b.WriteString("  if [ \"$n\" -ge " + strconv.Itoa(ticks) + " ]; then echo \"" + statusMarker + " 0 -\"; break; fi\n")
+	b.WriteString("  if [ \"$n\" -ge " + strconv.Itoa(readyTicks) + " ]; then emit 4 -; break; fi\n")
+	b.WriteString("  sleep " + pollInterval + "\n")
+	b.WriteString("done\n")
+	// 未就绪的失败路径（status 2/4）统一在此退出，不再键入。
+	b.WriteString("if [ \"${2:-}\" != \"bash\" ]; then echo \"" + outputMarker + "\"; exit 0; fi\n")
+
+	// 记录缓冲基线：之后只读本次新增内容，重启或复用窗口后旧哨兵不会误判。
+	b.WriteString("hs=$(tmux display -p -t '" + target + "' '#{history_size}')\n")
+	b.WriteString("case \"$hs\" in ''|*[!0-9]*) hs=0 ;; esac\n")
+
+	// 键入起始哨兵，随后逐行键入命令。命令体经 base64 传输，解码到变量后
+	// 由 send-keys 逐行投递：窗口里是明文命令与真实回显，换行由 Enter 执行。
+	b.WriteString("tmux send-keys -t '" + target + "' -l 'echo " + beginMarker + "'\n")
+	b.WriteString("tmux send-keys -t '" + target + "' Enter\n")
+	b.WriteString("sleep 0.05\n")
+	b.WriteString("payload=$(echo " + encoded + "|base64 -d)\n")
+	b.WriteString("printf '%s\\n' \"$payload\" | while IFS= read -r line; do\n")
+	b.WriteString("  tmux send-keys -t '" + target + "' -l \"$line\"\n")
+	b.WriteString("  tmux send-keys -t '" + target + "' Enter\n")
+	b.WriteString("  sleep 0.03\n")
+	b.WriteString("done\n")
+	// 结束哨兵：执行时展开为「哨兵 退出码」，是缓冲里唯一能命中锚定形状的行。
+	b.WriteString("tmux send-keys -t '" + target + "' -l 'echo " + doneMarker + " $?'\n")
+	b.WriteString("tmux send-keys -t '" + target + "' Enter\n")
+
+	// 远端轮询完成哨兵，只在基线之后的新增缓冲里找，等待不出 SSH 往返。
+	b.WriteString("ticks=" + strconv.Itoa(ticks) + "\nn=0\ncode=\n")
+	b.WriteString("while : ; do\n")
+	b.WriteString(`  pane=$(tmux capture-pane -p -S "$hs" -t '` + target + `' 2>/dev/null) || { emit 2 -; break; }
+`)
+	b.WriteString(`  code=$(printf '%s\n' "$pane" | sed -n 's/^__RET_DONE__ \([0-9][0-9]*\)$/\1/p' | tail -1)
+`)
+	b.WriteString("  if [ -n \"$code\" ]; then emit 1 \"$code\"; break; fi\n")
+	b.WriteString("  n=$((n+1))\n")
+	b.WriteString("  if [ \"$n\" -ge \"$ticks\" ]; then emit 0 -; break; fi\n")
 	b.WriteString("  sleep " + pollInterval + "\n")
 	b.WriteString("done\n")
 	b.WriteString("echo \"" + outputMarker + "\"\n")
-	b.WriteString("tmux capture-pane -p -S - -t '" + target + "' 2>/dev/null\n")
+	b.WriteString("tmux capture-pane -p -S \"$hs\" -t '" + target + "' 2>/dev/null\n")
 	// 结论全部由状态行携带，最后一条命令的退出码不得泄漏为脚本退出码。
 	b.WriteString("exit 0\n")
 	return b.String()
 }
 
-// parseStartResult 解析 startScript 的输出。
+// parseStartResult 解析 execScript 的输出。
 // 状态 3 表示目标会话存在但不归本工具管理，拒绝复用。
 func parseStartResult(session, raw string) (sessionResult, error) {
 	res := sessionResult{Mode: modeTmux, Session: session}
@@ -193,6 +248,34 @@ func parseStartResult(session, raw string) (sessionResult, error) {
 	}
 	res.Output, res.Truncated = cleanOutput(strings.Join(body, "\n"))
 	return res, nil
+}
+
+// extractPaneResult 从窗口缓冲切片里截取本条命令的结果：
+// 起始哨兵行之后、结束哨兵行之前的全部行（含命令回显与输出）。
+// found=false 表示没找到完整哨兵对（超时、被人工干预），调用方应回退到原始缓冲。
+func extractPaneResult(raw string) (string, bool) {
+	lines := strings.Split(raw, "\n")
+	begin, done := -1, -1
+	for i, line := range lines {
+		t := strings.TrimRight(line, " \t\r")
+		if t == beginMarker {
+			begin = i
+			continue
+		}
+		if doneLinePattern.MatchString(t) {
+			done = i
+		}
+	}
+	if begin < 0 || done <= begin {
+		return raw, false
+	}
+	return strings.Join(lines[begin+1:done], "\n"), true
+}
+
+// paneResultText 是 extractPaneResult 的单值形式：找不到哨兵对时原样返回缓冲。
+func paneResultText(raw string) string {
+	text, _ := extractPaneResult(raw)
+	return text
 }
 
 // cleanOutput 去掉 tmux 的退出提示行、行尾空白和尾部空行，并在超长时截断。
