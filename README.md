@@ -80,6 +80,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o rmc-arm64 .
 
 ## 接入 pi
 
+两种方式，可并存：MCP 接入提供远端工具，扩展接入把本机 bash 也路由进 tmux。
+
+### 方式一：MCP 工具
+
 先 `make install`，再写入 `~/.pi/agent/mcp.json`：
 
 ```json
@@ -105,7 +109,19 @@ pi mcp add rmc --command rmc --timeout 300
 
 stdio 方式不需要常驻服务、不需要端口、不需要 token，pi 启动时拉起进程，会话结束进程退出。
 
-## 前置条件
+### 方式二：本地 bash 走 tmux（pi 扩展）
+
+`pi/rmc-local-bash.ts` 把 pi 内置的 `bash` 工具和 `!` 命令覆盖为经 rmc 执行，默认目标 `ssh localhost`。本机命令因此也拥有 tmux 的全部可观测性：人可 attach 旁观、超时命令留在窗口继续跑、Esc 中止不杀进程。
+
+```bash
+ln -sf <仓库路径>/pi/rmc-local-bash.ts ~/.pi/agent/extensions/rmc-local-bash.ts
+```
+
+前置条件：`rmc` 在 PATH 中且 `ssh localhost` 免密可用。可用环境变量覆盖：`RMC_LOCAL_BIN`（默认 `rmc`）、`RMC_LOCAL_HOST`（默认 `localhost`）。用 `/rmc-local` 查看通道状态与当前 tmux 会话名。
+
+实现说明：扩展内常驻一个 rmc 子进程走 JSON-RPC stdio（独立于 MCP 接入的那份实例），每个命令组装为「cd 到 pi 的 cwd + 透传 PI_* 环境变量 + bash -c 原命令」后经 base64 进入 tmux 窗口；pi 会话退出时自动删除对应 tmux 会话。超时、截断、输出上限等语义与内置 bash 一致，但 bash 工具的实时流式预览在此路径下不生效（输出在命令结束时一次性返回，中途可 attach 旁观）。
+
+### 前置条件
 
 1. 本机 `~/.ssh/config` 里已经有目标设备的免密配置。设备清单和跳板配置见 `DEVICES.md` 对应的运维记录。
 2. 目标设备装有 tmux。版本低于 3.4 时 `remain-on-exit-format` 不可用，本工具不依赖它，只依赖 1.8 起就有的 `pane_dead_status`。
