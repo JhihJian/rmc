@@ -184,6 +184,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return directExec(directCtx, args)
 	}
 
+	seq := newSentinelSeq()
 	stdout, stderr, code, err := runSSH(callCtx, args.Host, execScript(session, window, args.Command, args.TimeoutSeconds))
 	if err != nil {
 		slots.release(window, slotOrphan)
@@ -199,7 +200,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return fmt.Sprintf("remote script exited %d: %s", code, msg), true
 	}
 
-	resp, err := parseStartResult(session, stdout)
+	resp, err := parseStartResult(session, stdout, seq)
 	if err != nil {
 		slots.release(window, slotOrphan)
 		return err.Error(), true
@@ -232,7 +233,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		Session:   resp.Session,
 		Window:    &w,
 		TimedOut:  !resp.Dead,
-		Output:    paneResultText(resp.Output),
+		Output:    paneResultText(resp.Output, seq),
 		Truncated: resp.Truncated,
 	}
 	if resp.Dead {

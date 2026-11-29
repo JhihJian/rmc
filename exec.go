@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // busyHint 是 status 4（窗口忙）的统一指引文本。
@@ -32,11 +33,11 @@ const (
 	pollInterval = "0.2"
 	maxOutput    = 96 * 1024
 
-	// beginMarker/doneMarker 是键入窗口的完成哨兵。命令体前后各键入一行
-	// echo 哨兵，远端轮询在本次新增缓冲里锚定 done 行判定结束并取回退出码。
-	// 哨兵行有行首锚定加数字后缀，键入回显（带提示符前缀、$? 未展开）不会误匹配。
-	beginMarker = "__RET_BEGIN__"
-	doneMarker  = "__RET_DONE__"
+	// beginMarker/doneMarker 是键入窗口的完成哨兵前缀，写入时拼接当次序号：
+	// __RET_BEGIN_<seq>__ / __RET_DONE_<seq>__ <exit>。带序号后旧命令的哨兵
+	// 不再参与锚定，输出超限挤进旧历史时也能准确截取本次区间。
+	beginMarker = "__RET_BEGIN_"
+	doneMarker  = "__RET_DONE_"
 
 	// readyTicks 是新建/重建窗口后等待 bash 就绪的总轮数上限。
 	readyTicks = 15
@@ -49,8 +50,9 @@ var (
 	sessionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 	// 旧版 tmux 在 remain-on-exit 时插入的提示行，不属于命令输出。
 	deadBannerPattern = regexp.MustCompile(`^Pane is dead \(`)
-	// 完成哨兵行：行首锚定 + 数字退出码。键入回显带提示符前缀且 $? 未展开，不会命中。
-	doneLinePattern = regexp.MustCompile(`^__RET_DONE__ ([0-9]{1,3})$`)
+	// 完成哨兵行：行首锚定 + 当次序号 + 数字退出码。键入回显带提示符前缀且 $? 未展开，不会命中。
+	doneLinePattern   = `^__RET_DONE_([0-9a-z]+)__ ([0-9]{1,3})$`
+	doneLinePatternRe = regexp.MustCompile(doneLinePattern)
 )
 
 // sessionResult 是远端一次调用返回的解析结果。
@@ -62,6 +64,12 @@ type sessionResult struct {
 	ExitCode  string
 	Output    string
 	Truncated bool
+	Seq       string
+}
+
+// newSentinelSeq 生成当次执行的哨兵序号（纳秒时间 base36，同一窗口碰撞概率可忽略）。
+func newSentinelSeq() string {
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
 func validateHost(host string) error {
@@ -132,6 +140,10 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 		ticks = 1
 	}
 	target := fmt.Sprintf("%s:%d", session, window)
+	// 哨兵带当次序号：旧命令的哨兵变成死数据，不参与本次锚定。
+	seq := newSentinelSeq()
+	beginLine := beginMarker + seq + "__"
+	doneLine := doneMarker + seq + "__"
 
 	var b strings.Builder
 	// 状态输出统一走 emit，保证解析端只见一条状态行。
@@ -185,7 +197,7 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 
 	// 键入起始哨兵，随后逐行键入命令。命令体经 base64 传输，解码到变量后
 	// 由 send-keys 逐行投递：窗口里是明文命令与真实回显，换行由 Enter 执行。
-	b.WriteString("tmux send-keys -t '" + target + "' -l 'echo " + beginMarker + "'\n")
+	b.WriteString("tmux send-keys -t '" + target + "' -l 'echo " + beginLine + "'\n")
 	b.WriteString("tmux send-keys -t '" + target + "' Enter\n")
 	b.WriteString("sleep 0.05\n")
 	b.WriteString("payload=$(echo " + encoded + "|base64 -d)\n")
@@ -195,15 +207,17 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	b.WriteString("  sleep 0.03\n")
 	b.WriteString("done\n")
 	// 结束哨兵：执行时展开为「哨兵 退出码」，是缓冲里唯一能命中锚定形状的行。
-	b.WriteString("tmux send-keys -t '" + target + "' -l 'echo " + doneMarker + " $?'\n")
+	b.WriteString("tmux send-keys -t '" + target + "' -l 'echo " + doneLine + " $?'\n")
 	b.WriteString("tmux send-keys -t '" + target + "' Enter\n")
 
 	// 远端轮询完成哨兵，只在基线之后的新增缓冲里找，等待不出 SSH 往返。
 	b.WriteString("ticks=" + strconv.Itoa(ticks) + "\nn=0\ncode=\n")
 	b.WriteString("while : ; do\n")
-	b.WriteString(`  pane=$(tmux capture-pane -p -S $(( hs - $(tmux display -p -t '` + target + `' '#{history_size}') )) -t '` + target + `' 2>/dev/null) || { emit 2 -; break; }
+	b.WriteString("  off=$(( hs - $(tmux display -p -t '" + target + "' '#{history_size}') ))\n")
+	b.WriteString("  [ \"$off\" -lt 0 ] && off=0\n")
+	b.WriteString(`  pane=$(tmux capture-pane -p -S $off -t '` + target + `' 2>/dev/null) || { emit 2 -; break; }
 `)
-	b.WriteString(`  code=$(printf '%s\n' "$pane" | sed -n 's/^__RET_DONE__ \([0-9][0-9]*\)$/\1/p' | tail -1)
+	b.WriteString(`  code=$(printf '%s\n' "$pane" | sed -n 's/^` + doneLine + ` \([0-9][0-9]*\)$/\1/p' | tail -1)
 `)
 	b.WriteString("  if [ -n \"$code\" ]; then emit 1 \"$code\"; break; fi\n")
 	b.WriteString("  n=$((n+1))\n")
@@ -211,16 +225,18 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	b.WriteString("  sleep " + pollInterval + "\n")
 	b.WriteString("done\n")
 	b.WriteString("echo \"" + outputMarker + "\"\n")
-	b.WriteString("tmux capture-pane -p -S $(( hs - $(tmux display -p -t '" + target + "' '#{history_size}'))) -t '" + target + "' 2>/dev/null\n")
+	b.WriteString("off=$(( hs - $(tmux display -p -t '" + target + "' '#{history_size}') ))\n")
+	b.WriteString("[ \"$off\" -lt 0 ] && off=0\n")
+	b.WriteString("tmux capture-pane -p -S $off -t '" + target + "' 2>/dev/null\n")
 	// 结论全部由状态行携带，最后一条命令的退出码不得泄漏为脚本退出码。
 	b.WriteString("exit 0\n")
 	return b.String()
 }
 
-// parseStartResult 解析 execScript 的输出。
-// 状态 3 表示目标会话存在但不归本工具管理，拒绝复用。
-func parseStartResult(session, raw string) (sessionResult, error) {
-	res := sessionResult{Mode: modeTmux, Session: session}
+// parseStartResult 解析 execScript 的输出。seq 是当次哨兵序号，用于提取本条
+// 命令的输出区间。状态 3 表示目标会话存在但不归本工具管理，拒绝复用。
+func parseStartResult(session, raw, seq string) (sessionResult, error) {
+	res := sessionResult{Mode: modeTmux, Session: session, Seq: seq}
 	statusLine := ""
 	afterOutput := false
 	var body []string
@@ -260,18 +276,21 @@ func parseStartResult(session, raw string) (sessionResult, error) {
 }
 
 // extractPaneResult 从窗口缓冲切片里截取本条命令的结果：
-// 起始哨兵行之后、结束哨兵行之前的全部行（含命令回显与输出）。
+// 当次序号的起始哨兵行之后、结束哨兵行之前的全部行（含命令回显与输出）。
+// 带序号后旧命令留在缓冲里的哨兵不会命中，输出超限挤进旧历史也能准确截取。
 // found=false 表示没找到完整哨兵对（超时、被人工干预），调用方应回退到原始缓冲。
-func extractPaneResult(raw string) (string, bool) {
+func extractPaneResult(raw, seq string) (string, bool) {
+	beginLine := beginMarker + seq + "__"
+	doneRe := regexp.MustCompile(`^` + regexp.QuoteMeta(doneMarker+seq+"__") + ` ([0-9]{1,3})$`)
 	lines := strings.Split(raw, "\n")
 	begin, done := -1, -1
 	for i, line := range lines {
 		t := strings.TrimRight(line, " \t\r")
-		if t == beginMarker {
+		if t == beginLine {
 			begin = i
 			continue
 		}
-		if doneLinePattern.MatchString(t) {
+		if doneRe.MatchString(t) {
 			done = i
 		}
 	}
@@ -282,8 +301,8 @@ func extractPaneResult(raw string) (string, bool) {
 }
 
 // paneResultText 是 extractPaneResult 的单值形式：找不到哨兵对时原样返回缓冲。
-func paneResultText(raw string) string {
-	text, _ := extractPaneResult(raw)
+func paneResultText(raw, seq string) string {
+	text, _ := extractPaneResult(raw, seq)
 	return text
 }
 

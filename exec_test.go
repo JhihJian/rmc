@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -72,8 +73,12 @@ func TestExecScriptEmbeddsBase64Only(t *testing.T) {
 	if !strings.Contains(script, "hs=$(( ${base% *} + ${base#* } ))") {
 		t.Fatal("baseline must anchor history_size + pane_height, not raw history_size")
 	}
-	if !strings.Contains(script, "-S $(( hs - $(tmux display") {
+	if !strings.Contains(script, "off=$(( hs - $(tmux display -p -t") {
 		t.Fatal("capture must translate the anchor to the current -S offset")
+	}
+	// 本次输出把旧行挤出历史后位移会变负，必须收敛为 0，避免抓到全量缓冲。
+	if !strings.Contains(script, `[ "$off" -lt 0 ] && off=0`) {
+		t.Fatal("negative baseline offset must clamp to 0")
 	}
 }
 
@@ -151,25 +156,28 @@ func TestExecScriptReuseAndGuard(t *testing.T) {
 }
 
 func TestExtractPaneResult(t *testing.T) {
+	seq := "k3x9z1"
 	pane := strings.Join([]string{
 		"old line A",
-		"old line B",
-		"ret> echo " + beginMarker, // 键入回显带提示符前缀，不参与锚定
-		beginMarker,                // echo 的输出行才是锚点
+		// 旧命令的带序号哨兵是死数据，不得参与本次锚定
+		doneMarker + "old0__ 0",
+		beginMarker + "old1__",
+		// begin 哨兵的 echo 输出行才是本次区间锚点（带提示符的键入回显不命中）
+		beginMarker + seq + "__",
 		"ret> echo hello world",
 		"hello world",
-		"ret> echo " + doneMarker + " $?",
-		doneMarker + " 0",
+		"ret> echo " + doneMarker + seq + "__ $?",
+		doneMarker + seq + "__ 0",
 		"ret> ",
 	}, "\n")
-	got, found := extractPaneResult(pane)
+	got, found := extractPaneResult(pane, seq)
 	if !found {
 		t.Fatal("sentinel pair must be found")
 	}
 	want := strings.Join([]string{
 		"ret> echo hello world",
 		"hello world",
-		"ret> echo " + doneMarker + " $?",
+		"ret> echo " + doneMarker + seq + "__ $?",
 	}, "\n")
 	if got != want {
 		t.Errorf("extract = %q, want %q", got, want)
@@ -177,8 +185,8 @@ func TestExtractPaneResult(t *testing.T) {
 }
 
 func TestExtractPaneResultFallback(t *testing.T) {
-	// 找不到完整哨兵对时原样返回，调用方兜底。
-	got, found := extractPaneResult("just some lines\nwithout markers")
+	// 找不到本序号的哨兵对时原样返回，调用方兜底。
+	got, found := extractPaneResult("just some lines\nwithout markers", "s1")
 	if found {
 		t.Error("found must be false without sentinels")
 	}
@@ -188,15 +196,16 @@ func TestExtractPaneResultFallback(t *testing.T) {
 }
 
 func TestDoneLinePattern(t *testing.T) {
-	if !doneLinePattern.MatchString(doneMarker + " 0") {
-		t.Error("done line must match")
+	re := regexp.MustCompile(doneLinePattern)
+	if !re.MatchString(doneMarker + "abc123__ 0") {
+		t.Error("done line with seq must match")
 	}
-	if !doneLinePattern.MatchString(doneMarker + " 130") {
+	if !re.MatchString(doneMarker + "zz__ 130") {
 		t.Error("signal exit code must match")
 	}
-	// 键入回显带提示符或未展开的 $?，不能命中。
-	for _, bad := range []string{"ret> echo " + doneMarker + " $?", "echo " + doneMarker + " $?", doneMarker + " $?"} {
-		if doneLinePattern.MatchString(bad) {
+	// 键入回显带提示符或未展开的 $?、其他序号的哨兵，都不能命中。
+	for _, bad := range []string{"ret> echo " + doneMarker + "a__ $?", doneMarker + "a__ $?", doneMarker + "__ 0"} {
+		if re.MatchString(bad) {
 			t.Errorf("echo line must not match: %q", bad)
 		}
 	}
@@ -309,7 +318,7 @@ func TestSlotsSessionGoneAndDrop(t *testing.T) {
 
 func TestParseStartResultRejectsForeign(t *testing.T) {
 	raw := statusMarker + " 3 -\n"
-	if _, err := parseStartResult("mine", raw); err == nil {
+	if _, err := parseStartResult("mine", raw, "s1"); err == nil {
 		t.Fatal("status 3 must be an error")
 	}
 }
@@ -323,7 +332,7 @@ func TestParseStartResult(t *testing.T) {
 		"line two",
 	}, "\n")
 
-	res, err := parseStartResult("ret-a", raw)
+	res, err := parseStartResult("ret-a", raw, "s1")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -343,7 +352,7 @@ func TestParseStartResult(t *testing.T) {
 
 func TestParseStartResultStillRunning(t *testing.T) {
 	raw := statusMarker + " 0 -\n" + outputMarker + "\npartial"
-	res, err := parseStartResult("ret-b", raw)
+	res, err := parseStartResult("ret-b", raw, "s2")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -359,7 +368,7 @@ func TestParseStartResultStillRunning(t *testing.T) {
 }
 
 func TestParseStartResultMissingStatus(t *testing.T) {
-	if _, err := parseStartResult("ret-c", "garbage only"); err == nil {
+	if _, err := parseStartResult("ret-c", "garbage only", "s3"); err == nil {
 		t.Fatal("want error when status marker is absent")
 	}
 }
