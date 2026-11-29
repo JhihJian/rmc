@@ -149,9 +149,13 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	// 基建失败（如会话刚被并发 kill 删除）统一走 status 2，让 Go 侧复位槽位。
 	b.WriteString("  tmux new-window -d -t '" + target + "' -n task 'bash -i' || { emit 2 -; exit 0; }\n")
 	b.WriteString("fi\n")
-	// remain-on-exit、history-limit 只设在本会话窗口上，归属标记只设在本会话上，不碰目标机全局配置。
+	// remain-on-exit、history-limit 只设在本会话，归属标记同样只设在本会话，不碰目标机全局配置。
+	// 实测（tmux 3.4）：history-limit 只在 pane 创建时刻生效——新窗口的 pane 从会话作用域继承，
+	// respawn-pane 沿用窗口原值，事后 set-window-option 无效。所以设会话作用域，窗口在建之后
+	// 创建即继承；remain-on-exit 再补一份 window 级保险，兼顾设置之前已存在的窗口。
+	b.WriteString("tmux set-option -t '" + session + "' history-limit " + historyLimit + "\n")
+	b.WriteString("tmux set-option -t '" + session + "' remain-on-exit on\n")
 	b.WriteString("tmux set-window-option -t '" + target + "' remain-on-exit on\n")
-	b.WriteString("tmux set-window-option -t '" + target + "' history-limit " + historyLimit + "\n")
 	b.WriteString("tmux set-option -t '" + session + "' " + managedOption + " 1\n")
 
 	// 窗口状态守卫：只有前台已是持久 bash（空闲）才键入新命令。

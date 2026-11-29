@@ -83,7 +83,11 @@ func TestExecScriptKeepsHostGlobals(t *testing.T) {
 	if strings.Contains(script, "set-option -g") {
 		t.Fatal("script must not touch global tmux options")
 	}
+	// history-limit 与 remain-on-exit 设会话作用域（新建窗口的 pane 从会话继承），
+	// remain-on-exit 再补 window 级保险；均不碰全局配置。
 	for _, want := range []string{
+		"set-option -t 'mine' history-limit " + historyLimit,
+		"set-option -t 'mine' remain-on-exit on",
 		"set-window-option -t 'mine:2' remain-on-exit on",
 		"set-option -t 'mine' " + managedOption + " 1",
 	} {
