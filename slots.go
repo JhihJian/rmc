@@ -14,9 +14,10 @@ const maxSlots = 4
 // slotState 是窗口槽位的状态。
 //
 //	free     空闲，可直接执行新命令。
-//	inFlight 调用进行中，远端脚本正在轮询该窗口，绝不能 respawn。
+//	inFlight 调用进行中，远端脚本正在轮询该窗口。
 //	orphan   调用已返回但命令可能仍在窗口里跑（超时、SSH 失败、上下文取消）。
-//	         复用 orphan 即声明放弃旧命令，respawn-pane -k 中止它。
+//	         复用 orphan 只是一次尝试：窗口是否真正空闲由远端状态守卫裁决，
+//	         有命令在跑则被拒绝并返回忙，本工具绝不中止运行中的命令。
 type slotState int
 
 const (
@@ -41,6 +42,9 @@ type hostSlots struct {
 	mu    sync.Mutex
 	slots [maxSlots]slotState
 	last  int // 最近一次 exec 使用的窗口，read/kill 的默认寻址目标，-1 表示无
+	// orphanCursor 是 orphan 复用尝试的轮换起点：被守卫拒绝后下次换一个，
+	// 避免反复撞同一个还在运行的窗口。
+	orphanCursor int
 }
 
 // slotTable 是全部主机的槽位表。每请求一个 goroutine，访问必须经 mutex。
@@ -72,10 +76,12 @@ func (m *hostSlots) acquire() (window int, reclaim bool) {
 			return i, false
 		}
 	}
-	for i := 0; i < maxSlots; i++ {
+	for k := 0; k < maxSlots; k++ {
+		i := (m.orphanCursor + k) % maxSlots
 		if m.slots[i] == slotOrphan {
 			m.slots[i] = slotInFlight
 			m.last = i
+			m.orphanCursor = (i + 1) % maxSlots
 			return i, true
 		}
 	}
@@ -145,7 +151,7 @@ func (m *hostSlots) busyReport() string {
 		b.WriteString("仍在执行等待返回: " + strings.Join(running, ", ") + "。")
 	}
 	if len(orphan) > 0 {
-		b.WriteString("已超时转入后台可复用: " + strings.Join(orphan, ", ") + "。")
+		b.WriteString("已超时转入后台，命令可能仍在运行: " + strings.Join(orphan, ", ") + "。")
 	}
 	return strings.TrimSpace(b.String())
 }

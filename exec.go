@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+// busyHint 是 status 4（窗口忙）的统一指引文本。
+const busyHint = "该窗口有命令正在运行，本工具不中止运行中的命令。可 read 等待其完成，或 kill 结束后重试，或改用其它空闲窗口。"
+
 const (
 	statusMarker = "__RET_STATUS__"
 	outputMarker = "__RET_OUTPUT__"
@@ -35,9 +38,7 @@ const (
 	beginMarker = "__RET_BEGIN__"
 	doneMarker  = "__RET_DONE__"
 
-	// idleTicks 是 Ctrl+C 后等待窗口回到提示符的宽限轮数，超时转硬复位。
-	idleTicks = 5
-	// readyTicks 是窗口就绪等待的总轮数上限（含 bash 启动）。
+	// readyTicks 是新建/重建窗口后等待 bash 就绪的总轮数上限。
 	readyTicks = 15
 	// historyLimit 是本工具窗口的回滚行数，保证长输出可回看、可截取。
 	historyLimit = "5000"
@@ -122,7 +123,8 @@ func DetectTmuxScript() string {
 //
 // 执行模型：窗口跑持久交互 bash，命令经 base64 传输后由 tmux send-keys 逐行键入，
 // 窗口里呈现明文命令与真实回显，输出在缓冲里追加，历史不丢。
-// 状态码：1=完成（含退出码），0=超时仍在跑，2=tmux 基建错误，3=会话不归本工具，4=窗口忙。
+// 本工具从不替 agent 中止窗口里还在跑的命令：窗口不空闲时返回 status 4 由调用方决定。
+// 状态码：1=完成（含退出码），0=超时仍在跑，2=tmux 基建错误，3=会话不归本工具，4=窗口忙（命令未结束，复用被拒绝）。
 func execScript(session string, window int, command string, timeoutSeconds int) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
 	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
@@ -152,23 +154,21 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	b.WriteString("tmux set-window-option -t '" + target + "' history-limit " + historyLimit + "\n")
 	b.WriteString("tmux set-option -t '" + session + "' " + managedOption + " 1\n")
 
-	// 窗口就绪：pane 死亡（人为 exit）或前台不是 bash（含旧版遗留的一次性脚本、
-	// 用户登录 shell）时先发 Ctrl+C，给 1 秒宽限，仍未回到提示符则硬复位为持久 bash。
-	b.WriteString("tmux send-keys -t '" + target + "' C-c\n")
-	b.WriteString("n=0\nrespawned=0\n")
+	// 窗口状态守卫：只有前台已是持久 bash（空闲）才键入新命令。
+	// 前台非 bash 表示有命令在跑：拒绝键入并报 status 4（附前台命令名），
+	// 不发 Ctrl+C，不替换 pane。pane 死亡（旧实现遗留、重启孤儿）时重建并等 bash 就绪。
+	b.WriteString("n=0\n")
 	b.WriteString("while : ; do\n")
-	b.WriteString("  st=$(tmux display -p -t '" + target + "' '#{pane_dead} #{pane_current_command}' 2>/dev/null) || { emit 2 -; break; }\n")
+	b.WriteString("  st=$(tmux display -p -t '" + target + "' '#{pane_dead} #{pane_current_command}' 2>/dev/null) || { emit 2 -; exit 0; }\n")
 	b.WriteString("  set -- $st\n")
-	b.WriteString("  if [ \"${1:-}\" = \"1\" ] || { [ \"${2:-}\" != \"bash\" ] && [ \"$n\" -ge " + strconv.Itoa(idleTicks) + " ] && [ \"$respawned\" = \"0\" ]; }; then\n")
-	b.WriteString("    tmux respawn-pane -k -t '" + target + "' 'bash -i' && respawned=1\n")
-	b.WriteString("  fi\n")
 	b.WriteString("  if [ \"${2:-}\" = \"bash\" ]; then break; fi\n")
+	b.WriteString("  if [ \"${1:-}\" = \"1\" ] && [ \"$n\" = \"0\" ]; then\n")
+	b.WriteString("    tmux respawn-pane -k -t '" + target + "' 'bash -i' || { emit 2 -; exit 0; }\n")
+	b.WriteString("  fi\n")
 	b.WriteString("  n=$((n+1))\n")
-	b.WriteString("  if [ \"$n\" -ge " + strconv.Itoa(readyTicks) + " ]; then emit 4 -; break; fi\n")
+	b.WriteString("  if [ \"$n\" -ge " + strconv.Itoa(readyTicks) + " ]; then emit 4 \"${2:-unknown}\"; exit 0; fi\n")
 	b.WriteString("  sleep " + pollInterval + "\n")
 	b.WriteString("done\n")
-	// 未就绪的失败路径（status 2/4）统一在此退出，不再键入。
-	b.WriteString("if [ \"${2:-}\" != \"bash\" ]; then echo \"" + outputMarker + "\"; exit 0; fi\n")
 
 	// 记录缓冲基线：之后只读本次新增内容，重启或复用窗口后旧哨兵不会误判。
 	b.WriteString("hs=$(tmux display -p -t '" + target + "' '#{history_size}')\n")

@@ -134,9 +134,12 @@ func TestExecScriptReuseAndGuard(t *testing.T) {
 	if !strings.Contains(script, "emit 3 -") {
 		t.Fatal("script must reject foreign sessions with status 3")
 	}
-	// 就绪流程必须先 Ctrl+C，让 orphan 命令在复位前被中止。
-	if !strings.Contains(script, "send-keys -t 'work:0' C-c") {
-		t.Error("readiness flow must interrupt leftovers with Ctrl+C")
+	// 运行中窗口必须被拒绝且不得被干扰：脚本里不得出现 Ctrl+C。
+	if strings.Contains(script, "C-c") {
+		t.Error("reuse must not interrupt a running command with Ctrl+C")
+	}
+	if !strings.Contains(script, `= "bash" ]; then break; fi`) || !strings.Contains(script, `emit 4 "${2:-unknown}"`) {
+		t.Error("running window must be refused with status 4 carrying the foreground command")
 	}
 }
 
@@ -239,6 +242,32 @@ func TestSlotsAcquireRelease(t *testing.T) {
 	// 全 in-flight 时仍拒绝。
 	if w, _ := m.acquire(); w != -1 {
 		t.Fatal("acquire with all in-flight must fail")
+	}
+}
+
+func TestSlotsOrphanRotation(t *testing.T) {
+	// 被守卫拒绝的 orphan 窗口下次不再被选中：复用尝试按游标轮换。
+	m := &hostSlots{last: -1}
+	for i := 0; i < maxSlots; i++ {
+		m.acquire()
+	}
+	m.release(1, slotOrphan)
+	m.release(3, slotOrphan)
+	// 首次尝试选最早入队的 orphan（窗口 1，游标默认指向它被释放的下一个位置不确定，
+	// 但两次尝试必须命中两个不同窗口）。
+	w1, ok1 := m.acquire()
+	if !ok1 {
+		t.Fatal("first orphan attempt must pick a window")
+	}
+	m.release(w1, slotOrphan) // 模拟被守卫拒绝后回到 orphan
+	w2, ok2 := m.acquire()
+	if !ok2 {
+		t.Fatal("second orphan attempt must pick a window")
+	}
+	m.release(w2, slotOrphan)
+	w3, _ := m.acquire()
+	if w3 == w1 && w3 == w2 && maxSlots > 2 {
+		t.Fatalf("rotation must move on after rejections: %d %d %d", w1, w2, w3)
 	}
 }
 

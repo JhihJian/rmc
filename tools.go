@@ -26,7 +26,8 @@ func toolDefinitions() []map[string]any {
 				"命令通过 base64 传输，可安全携带引号、$ 和换行。" +
 				"无需传会话参数：本进程自动使用专属 tmux 会话，跨调用持续复用同一组窗口，人可 attach 旁观全程。" +
 				"并发命令自动分配最多 " + strconv.Itoa(maxSlots) + " 个窗口；窗口满时返回各窗口状态，用 read/kill 处理后重试。" +
-				"复用窗口会中止上一条还在跑的命令；窗口输出可能被后续命令清空，需要留存请及时 read。",
+				"本工具绝不中止运行中的命令：窗口里还有命令在跑时复用会被拒绝（提示正在运行及处理建议）。" +
+				"窗口历史不被清空，可随时 read 回看。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -165,7 +166,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	window, _ := slots.acquire()
 	if window < 0 {
 		return "并发已满（上限 " + strconv.Itoa(maxSlots) + "）。" + slots.busyReport() +
-			"\n可先 read 读取已完成窗口的输出，或 kill 指定 window 结束单个任务后重试。", true
+			"\n本工具不会中止运行中的命令；可先 read 读取窗口输出等待完成，或 kill 指定 window 结束单个任务后重试。", true
 	}
 	// Go 侧超时留出余量，让远端等待先返回结论。
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second+20*time.Second)
@@ -211,10 +212,10 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		return toJSON(reply), false
 	}
 	if resp.Status == "4" {
-		// 窗口未就绪（前台不是 bash 且无法复位）：只复位当前槽位。
-		slots.release(window, slotFree)
+		// 窗口忙（有命令在跑，复用被守卫拒绝）：槽位按 orphan 记录，返回指引。
+		slots.release(window, slotOrphan)
 		reply := execReply{Mode: resp.Mode, Session: resp.Session, Window: &window}
-		return toJSON(reply), false
+		return "窗口 " + strconv.Itoa(window) + " " + busyHint + "（正在运行: " + strings.TrimSpace(resp.ExitCode) + "）\n" + toJSON(reply), false
 	}
 	switch resp.Status {
 	case "1":
