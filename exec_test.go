@@ -53,7 +53,7 @@ func TestExecScriptEmbeddsBase64Only(t *testing.T) {
 	// 命令里的 shell 元字符不能直接出现在脚本里，只能以 base64 形式出现；
 	// 解码后经 send-keys 键入持久 shell，窗口里呈现明文。
 	dangerous := `echo "a b" ; rm -rf /tmp/x && echo $HOME 'quote'`
-	script := execScript("ret-test", 0, dangerous, 10)
+	script := execScript("ret-test", 0, "k3x9z1", dangerous, 10)
 
 	if strings.Contains(script, "rm -rf") {
 		t.Fatal("raw command leaked into script")
@@ -84,7 +84,7 @@ func TestExecScriptEmbeddsBase64Only(t *testing.T) {
 
 func TestExecScriptKeepsHostGlobals(t *testing.T) {
 	// remain-on-exit 与归属标记只能落在本工具自己的会话上，不能改目标机的全局配置。
-	script := execScript("mine", 2, "true", 10)
+	script := execScript("mine", 2, "k3x9z1", "true", 10)
 	if strings.Contains(script, "set-option -g") {
 		t.Fatal("script must not touch global tmux options")
 	}
@@ -110,7 +110,7 @@ func TestExecScriptTimeoutTicks(t *testing.T) {
 		-5:  "ticks=1",
 	}
 	for seconds, want := range cases {
-		script := execScript("ret-x", 1, "true", seconds)
+		script := execScript("ret-x", 1, "k3x9z1", "true", seconds)
 		if !strings.Contains(script, want) {
 			t.Errorf("timeout %d: want %q in script", seconds, want)
 		}
@@ -119,7 +119,7 @@ func TestExecScriptTimeoutTicks(t *testing.T) {
 
 func TestExecScriptWindowLifecycle(t *testing.T) {
 	// 窗口跑持久 bash；脚本不删除窗口，生命周期仍由槽位状态与 kill 管理。
-	script := execScript("ret-x", 3, "true", 10)
+	script := execScript("ret-x", 3, "k3x9z1", "true", 10)
 	if strings.Contains(script, "kill-window") || strings.Contains(script, "kill-session") {
 		t.Error("exec script must not delete windows; lifecycle is owned by slot states")
 	}
@@ -132,7 +132,7 @@ func TestExecScriptWindowLifecycle(t *testing.T) {
 }
 
 func TestExecScriptReuseAndGuard(t *testing.T) {
-	script := execScript("work", 0, "true", 10)
+	script := execScript("work", 0, "k3x9z1", "true", 10)
 
 	// 复用探测必须用 list-sessions + 精确名比对，不能用 -t 探测，避开前缀误命中。
 	if !strings.Contains(script, "list-sessions -F '#S|#{"+managedOption+"}'") {
@@ -170,15 +170,11 @@ func TestExtractPaneResult(t *testing.T) {
 		doneMarker + seq + "__ 0",
 		"ret> ",
 	}, "\n")
-	got, found := extractPaneResult(pane, seq)
+	got, found := extractPaneResult(pane, seq, "echo hello world")
 	if !found {
 		t.Fatal("sentinel pair must be found")
 	}
-	want := strings.Join([]string{
-		"ret> echo hello world",
-		"hello world",
-		"ret> echo " + doneMarker + seq + "__ $?",
-	}, "\n")
+	want := "hello world"
 	if got != want {
 		t.Errorf("extract = %q, want %q", got, want)
 	}
@@ -186,7 +182,7 @@ func TestExtractPaneResult(t *testing.T) {
 
 func TestExtractPaneResultFallback(t *testing.T) {
 	// 找不到本序号的哨兵对时原样返回，调用方兜底。
-	got, found := extractPaneResult("just some lines\nwithout markers", "s1")
+	got, found := extractPaneResult("just some lines\nwithout markers", "s1", "true")
 	if found {
 		t.Error("found must be false without sentinels")
 	}

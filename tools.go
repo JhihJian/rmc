@@ -185,7 +185,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 	}
 
 	seq := newSentinelSeq()
-	stdout, stderr, code, err := runSSH(callCtx, args.Host, execScript(session, window, args.Command, args.TimeoutSeconds))
+	stdout, stderr, code, err := runSSH(callCtx, args.Host, execScript(session, window, seq, args.Command, args.TimeoutSeconds))
 	if err != nil {
 		slots.release(window, slotOrphan)
 		return fmt.Sprintf("ssh to %s failed: %v", args.Host, err), true
@@ -233,7 +233,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		Session:   resp.Session,
 		Window:    &w,
 		TimedOut:  !resp.Dead,
-		Output:    paneResultText(resp.Output, seq),
+		Output:    paneResultText(resp.Output, seq, args.Command),
 		Truncated: resp.Truncated,
 	}
 	if resp.Dead {

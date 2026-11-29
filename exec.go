@@ -129,11 +129,15 @@ func DetectTmuxScript() string {
 // execScript 构造一次完整执行：确认归属与持久 shell 窗口、把命令逐行键入、
 // 远端轮询完成哨兵、返回本条命令的窗口缓冲切片。
 //
+// seq 由调用方生成并传入：哨兵序号必须与解析端（parseStartResult/paneResultText）
+// 用的是同一个，否则哨兵永远锚定不到，输出退化为原始缓冲。此前 seq 在此函数内部
+// 单独生成、调用方又生成一份，两端对不上，正是 e2e 输出未净化的根因。
+//
 // 执行模型：窗口跑持久交互 bash，命令经 base64 传输后由 tmux send-keys 逐行键入，
 // 窗口里呈现明文命令与真实回显，输出在缓冲里追加，历史不丢。
 // 本工具从不替 agent 中止窗口里还在跑的命令：窗口不空闲时返回 status 4 由调用方决定。
 // 状态码：1=完成（含退出码），0=超时仍在跑，2=tmux 基建错误，3=会话不归本工具，4=窗口忙（命令未结束，复用被拒绝）。
-func execScript(session string, window int, command string, timeoutSeconds int) string {
+func execScript(session string, window int, seq, command string, timeoutSeconds int) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(command))
 	ticks := timeoutSeconds * 5 // 每 0.2 秒一轮
 	if ticks < 1 {
@@ -141,7 +145,6 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	}
 	target := fmt.Sprintf("%s:%d", session, window)
 	// 哨兵带当次序号：旧命令的哨兵变成死数据，不参与本次锚定。
-	seq := newSentinelSeq()
 	beginLine := beginMarker + seq + "__"
 	doneLine := doneMarker + seq + "__"
 
@@ -275,13 +278,17 @@ func parseStartResult(session, raw, seq string) (sessionResult, error) {
 	return res, nil
 }
 
-// extractPaneResult 从窗口缓冲切片里截取本条命令的结果：
-// 当次序号的起始哨兵行之后、结束哨兵行之前的全部行（含命令回显与输出）。
-// 带序号后旧命令留在缓冲里的哨兵不会命中，输出超限挤进旧历史也能准确截取。
+// extractPaneResult 从窗口缓冲切片里截取本条命令的结果，并净化为纯输出：
+//   - 取当次序号的起始哨兵之后、结束哨兵之前的行；旧序号哨兵不会命中，
+//     输出超限挤进旧历史也能准确截取。
+//   - 剥掉含 __RET_ 的哨兵行，以及以任一命令行结尾的键入回显行（带提示符
+//     或裸键入残影均命中）；窗口显示不变，仅净化返回给调用方的文本。
+//
 // found=false 表示没找到完整哨兵对（超时、被人工干预），调用方应回退到原始缓冲。
-func extractPaneResult(raw, seq string) (string, bool) {
+func extractPaneResult(raw, seq, command string) (string, bool) {
 	beginLine := beginMarker + seq + "__"
 	doneRe := regexp.MustCompile(`^` + regexp.QuoteMeta(doneMarker+seq+"__") + ` ([0-9]{1,3})$`)
+	cmdLines := strings.Split(command, "\n")
 	lines := strings.Split(raw, "\n")
 	begin, done := -1, -1
 	for i, line := range lines {
@@ -297,12 +304,31 @@ func extractPaneResult(raw, seq string) (string, bool) {
 	if begin < 0 || done <= begin {
 		return raw, false
 	}
-	return strings.Join(lines[begin+1:done], "\n"), true
+	kept := make([]string, 0, done-begin)
+	for _, line := range lines[begin+1 : done] {
+		t := strings.TrimRight(line, " \t\r")
+		if strings.Contains(t, "__RET_") {
+			continue
+		}
+		tt := strings.TrimSpace(t)
+		echo := false
+		for _, cl := range cmdLines {
+			if cl != "" && strings.HasSuffix(tt, cl) {
+				echo = true
+				break
+			}
+		}
+		if echo {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return strings.Join(kept, "\n"), true
 }
 
 // paneResultText 是 extractPaneResult 的单值形式：找不到哨兵对时原样返回缓冲。
-func paneResultText(raw, seq string) string {
-	text, _ := extractPaneResult(raw, seq)
+func paneResultText(raw, seq, command string) string {
+	text, _ := extractPaneResult(raw, seq, command)
 	return text
 }
 
