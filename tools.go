@@ -233,7 +233,7 @@ func toolExec(ctx context.Context, raw json.RawMessage) (string, bool) {
 		Session:   resp.Session,
 		Window:    &w,
 		TimedOut:  !resp.Dead,
-		Output:    paneResultText(resp.Output, seq, args.Command),
+		Output:    resp.Output,
 		Truncated: resp.Truncated,
 	}
 	if resp.Dead {

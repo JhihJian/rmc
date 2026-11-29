@@ -289,7 +289,7 @@ export default function (pi: ExtensionAPI) {
 				const s = client.lastSession;
 				ctx.ui.notify(
 					s
-						? `rmc 通道正常，tmux 会话 ${s}。旁观：tmux attach -t ${s}`
+						? `rmc 通道正常，tmux 会话 ${s}。旁观：tmux attach -r -t ${s}`
 						: "rmc 通道正常，尚未创建 tmux 会话（首次执行命令后生成）。",
 					"info",
 				);
