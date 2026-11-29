@@ -171,8 +171,13 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	b.WriteString("done\n")
 
 	// 记录缓冲基线：之后只读本次新增内容，重启或复用窗口后旧哨兵不会误判。
-	b.WriteString("hs=$(tmux display -p -t '" + target + "' '#{history_size}')\n")
-	b.WriteString("case \"$hs\" in ''|*[!0-9]*) hs=0 ;; esac\n")
+	// capture-pane 的 -S 是「可见区顶部往下第 N 行」的相对位移，不是历史下标。
+	// 绝对锚点 = 当时(history+pane_height) - 当前(history)。若直接拿当时的
+	// history_size 当正数 -S，取景窗会随历史增长而滑动，导致切片漏行、
+	// 误撞旧哨兵或永远看不到新哨兵。
+	b.WriteString("base=$(tmux display -p -t '" + target + "' '#{history_size} #{pane_height}')\n")
+	b.WriteString("case \"$base\" in ''|*[!0-9]*) base='0 0' ;; esac\n")
+	b.WriteString("hs=$(( ${base% *} + ${base#* } ))\n")
 
 	// 键入起始哨兵，随后逐行键入命令。命令体经 base64 传输，解码到变量后
 	// 由 send-keys 逐行投递：窗口里是明文命令与真实回显，换行由 Enter 执行。
@@ -192,7 +197,7 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	// 远端轮询完成哨兵，只在基线之后的新增缓冲里找，等待不出 SSH 往返。
 	b.WriteString("ticks=" + strconv.Itoa(ticks) + "\nn=0\ncode=\n")
 	b.WriteString("while : ; do\n")
-	b.WriteString(`  pane=$(tmux capture-pane -p -S "$hs" -t '` + target + `' 2>/dev/null) || { emit 2 -; break; }
+	b.WriteString(`  pane=$(tmux capture-pane -p -S $(( hs - $(tmux display -p -t '` + target + `' '#{history_size}') )) -t '` + target + `' 2>/dev/null) || { emit 2 -; break; }
 `)
 	b.WriteString(`  code=$(printf '%s\n' "$pane" | sed -n 's/^__RET_DONE__ \([0-9][0-9]*\)$/\1/p' | tail -1)
 `)
@@ -202,7 +207,7 @@ func execScript(session string, window int, command string, timeoutSeconds int) 
 	b.WriteString("  sleep " + pollInterval + "\n")
 	b.WriteString("done\n")
 	b.WriteString("echo \"" + outputMarker + "\"\n")
-	b.WriteString("tmux capture-pane -p -S \"$hs\" -t '" + target + "' 2>/dev/null\n")
+	b.WriteString("tmux capture-pane -p -S $(( hs - $(tmux display -p -t '" + target + "' '#{history_size}'))) -t '" + target + "' 2>/dev/null\n")
 	// 结论全部由状态行携带，最后一条命令的退出码不得泄漏为脚本退出码。
 	b.WriteString("exit 0\n")
 	return b.String()

@@ -69,8 +69,11 @@ func TestExecScriptEmbeddsBase64Only(t *testing.T) {
 	if !strings.Contains(script, "#{pane_dead} #{pane_current_command}") {
 		t.Fatal("readiness probe missing")
 	}
-	if !strings.Contains(script, `-S "$hs"`) {
-		t.Fatal("wait must slice the pane buffer from the recorded baseline")
+	if !strings.Contains(script, "hs=$(( ${base% *} + ${base#* } ))") {
+		t.Fatal("baseline must anchor history_size + pane_height, not raw history_size")
+	}
+	if !strings.Contains(script, "-S $(( hs - $(tmux display") {
+		t.Fatal("capture must translate the anchor to the current -S offset")
 	}
 }
 
